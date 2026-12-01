@@ -27,6 +27,7 @@ struct ChannelView: View {
                     }
                 }
                 .listStyle(.plain)
+                .defaultScrollAnchor(.bottom)
                 .onChange(of: messages.last?.id) { _, id in
                     if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
                 }
@@ -44,6 +45,8 @@ struct ChannelView: View {
                         .foregroundStyle(.black)
                         Button("Mark heard") { model.markAllHeard(in: channelId) }
                             .buttonStyle(.bordered)
+                            .tint(.secondary)
+                            .foregroundStyle(.primary)
                     }
                 }
 
