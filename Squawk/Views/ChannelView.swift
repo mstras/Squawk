@@ -31,7 +31,11 @@ struct ChannelView: View {
                 .onChange(of: messages.last?.id) { _, id in
                     if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
                 }
-                .onAppear { if let id = messages.last?.id { proxy.scrollTo(id, anchor: .bottom) } }
+                .task(id: messages.count) {
+                    // Wait one layout pass so the list knows its row heights, then jump to the newest message.
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    if let id = messages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                }
             }
 
             VStack(spacing: 14) {
