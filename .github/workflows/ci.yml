@@ -62,7 +62,7 @@ jobs:
           stat -c '%u:%g %n' /tmp/squawk/data /tmp/squawk/data/squawk.db
           [ "$(stat -c '%u' /tmp/squawk/data/squawk.db)" = 1000 ]
           docker compose -f docker-compose.yml -f docker-compose.build.yml down
-
+      - name: Build (and push on main / version tags)
         uses: docker/build-push-action@v6
         with:
           context: server
