@@ -25,7 +25,7 @@ final class AppModel: ObservableObject {
     var visibleChannelId: String?
     @Published var errorMessage: String?
 
-    var pttAvailable: Bool { ptt.isAvailable }
+    var pttAvailable: Bool { ptt.isAvailable || Demo.enabled }
 
     // MARK: Services
 
@@ -75,6 +75,7 @@ final class AppModel: ObservableObject {
     func start() async {
         guard !started else { return }
         started = true
+        if Demo.enabled { seedDemo(); return }
         AudioSessionConfig.configure()
         watch.start()
         watch.send(credentials)
@@ -147,7 +148,7 @@ final class AppModel: ObservableObject {
     }
 
     private func connect() {
-        guard let url = api?.webSocketURL else { return }
+        guard !Demo.enabled, let url = api?.webSocketURL else { return }
         socket.connect(to: url)
     }
 
@@ -165,7 +166,7 @@ final class AppModel: ObservableObject {
     // MARK: Data
 
     func refresh() async {
-        guard let api else { return }
+        guard !Demo.enabled, let api else { return }
         do {
             async let meTask = api.me()
             async let channelsTask = api.channels()
@@ -189,7 +190,7 @@ final class AppModel: ObservableObject {
 
     func loadMessages(for channelId: String) async {
         messagesByChannel[channelId] = store.messages(in: channelId)
-        guard let api, let list = try? await api.messages(channelId: channelId) else { return }
+        guard !Demo.enabled, let api, let list = try? await api.messages(channelId: channelId) else { return }
         store.upsert(list)
         reloadLocal()
     }
@@ -253,6 +254,7 @@ final class AppModel: ObservableObject {
     /// "Tune in" makes this conversation the one the system talk button and lock-screen use,
     /// and makes incoming messages auto-play hands-free.
     func tune(to channel: Channel) {
+        if Demo.enabled { tunedChannelId = channel.id; return }
         guard ptt.isAvailable else { errorMessage = "Push-to-talk isn't available on this device. You can still hold the button to talk while the app is open."; return }
         ptt.join(channelId: channel.id, name: channel.name)
     }
@@ -291,7 +293,7 @@ final class AppModel: ObservableObject {
         if ptt.isAvailable { ptt.stopTransmitting() }
     }
 
-    var inputLevel: Float { fallbackChannelId != nil ? recorder.level : ptt.inputLevel }
+    var inputLevel: Float { Demo.enabled && isTransmitting ? 0.7 : fallbackChannelId != nil ? recorder.level : ptt.inputLevel }
 
     private var fallbackChannelId: String?
 
@@ -379,6 +381,25 @@ final class AppModel: ObservableObject {
             Task { await refresh() }
         default:
             break
+        }
+    }
+
+    // MARK: Demo (Debug builds launched with -demo, used for README screenshots)
+
+    private func seedDemo() {
+        guard Demo.screen != "onboarding" else { credentials = nil; return }
+        credentials = Demo.credentials
+        me = Demo.me
+        store.wipe()
+        store.upsert(Demo.messages)
+        channels = Demo.channels
+        isConnected = true
+        tunedChannelId = Demo.familyId
+        reloadLocal()
+        switch Demo.screen {
+        case "channel": openChannelId = Demo.familyId
+        case "talking": openChannelId = Demo.momId; isTransmitting = true
+        default: break
         }
     }
 

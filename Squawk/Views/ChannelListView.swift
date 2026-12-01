@@ -75,6 +75,14 @@ struct ChannelListView: View {
                 case .settings: SettingsView()
                 }
             }
+            .onAppear {
+                if let id = model.openChannelId { path = [id]; model.openChannelId = nil }
+                switch Demo.screen {
+                case "add": sheet = .addContact
+                case "settings": sheet = .settings
+                default: break
+                }
+            }
             .onChange(of: model.openChannelId) { _, id in
                 guard let id else { return }
                 path = [id]

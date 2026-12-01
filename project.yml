@@ -80,3 +80,9 @@ schemes:
       config: Debug
     archive:
       config: Release
+  SquawkWatch:
+    build:
+      targets:
+        SquawkWatch: all
+    run:
+      config: Debug

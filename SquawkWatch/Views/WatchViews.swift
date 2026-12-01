@@ -2,9 +2,10 @@ import SwiftUI
 
 struct WatchRootView: View {
     @EnvironmentObject private var model: WatchModel
+    @State private var path: [String] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Group {
                 if model.credentials == nil {
                     VStack(spacing: 8) {
@@ -19,6 +20,9 @@ struct WatchRootView: View {
                 }
             }
             .navigationTitle("Squawk")
+        }
+        .onAppear {
+            if Demo.screen == "channel" || Demo.screen == "talking" { path = [Demo.momId] }
         }
         .alert("Squawk", isPresented: Binding(
             get: { model.errorMessage != nil },

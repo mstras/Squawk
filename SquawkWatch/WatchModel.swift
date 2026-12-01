@@ -32,6 +32,7 @@ final class WatchModel: NSObject, ObservableObject {
             credentials = try? JSONDecoder().decode(Credentials.self, from: data)
         }
         unheard = store.unheard()
+        if Demo.enabled { seedDemo() }
         player.onChange = { [weak self] id in self?.playingMessageId = id }
         player.onFinished = { [weak self] id in self?.didHear(id) }
         if WCSession.isSupported() {
@@ -90,6 +91,7 @@ final class WatchModel: NSObject, ObservableObject {
     }
 
     func refresh() async {
+        guard !Demo.enabled else { return }
         guard let api else { requestCredentialsFromPhone(); return }
         do {
             async let c = api.channels()
@@ -120,7 +122,7 @@ final class WatchModel: NSObject, ObservableObject {
 
     func loadMessages(for channelId: String) async {
         messagesByChannel[channelId] = store.messages(in: channelId)
-        guard let api, let list = try? await api.messages(channelId: channelId, limit: 30) else { return }
+        guard !Demo.enabled, let api, let list = try? await api.messages(channelId: channelId, limit: 30) else { return }
         store.upsert(list)
         reload()
     }
@@ -135,6 +137,18 @@ final class WatchModel: NSObject, ObservableObject {
     }
 
     func unheardCount(in channelId: String) -> Int { unheard.filter { $0.channelId == channelId }.count }
+
+    // MARK: Demo
+
+    private func seedDemo() {
+        credentials = Demo.credentials
+        myId = Demo.meId
+        store.wipe()
+        store.upsert(Demo.messages)
+        channels = Demo.channels
+        reload()
+        if Demo.screen == "talking" { isRecording = true }
+    }
 
     // MARK: Talk
 

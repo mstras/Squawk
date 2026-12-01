@@ -8,11 +8,87 @@ A self-hosted replacement for the Apple Watch **Walkie-Talkie** app that Apple r
 - **1-to-1 contacts and group channels.** Add someone with their 6-character invite code, or create a channel and share its join code.
 - **Your own relay.** A small Node container on homeserv. Audio never touches a third-party service, apart from Apple's push service for wake-ups.
 
+<p align="center">
+  <img src="docs/screenshots/iphone-list.png" width="200" alt="Conversations with unheard messages">
+  <img src="docs/screenshots/iphone-channel.png" width="200" alt="Group channel">
+  <img src="docs/screenshots/iphone-talking.png" width="200" alt="Talking">
+  <img src="docs/screenshots/watch-channel.png" width="150" alt="Apple Watch">
+</p>
+
+## Screenshots
+
+### iPhone
+
+| Conversations | Group channel | Talking |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/iphone-list.png" width="230"> | <img src="docs/screenshots/iphone-channel.png" width="230"> | <img src="docs/screenshots/iphone-talking.png" width="230"> |
+| Unheard banner with one-tap **Play all**, per-conversation badges, and the conversation in walkie-talkie mode | Message history, unheard dots, **Play unheard**, hold-to-talk button and the **Walkie-talkie mode** switch | The button turns red while you hold it; the clip sends when you let go |
+
+| Add contact | Settings | Sign in |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/iphone-add.png" width="230"> | <img src="docs/screenshots/iphone-settings.png" width="230"> | <img src="docs/screenshots/iphone-onboarding.png" width="230"> |
+| Share your invite code, or enter theirs | Profile, auto-play, relay status, sign out | First launch: name, relay address, server password |
+
+### Apple Watch
+
+| Conversations | Conversation | Talking |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/watch-list.png" width="170"> | <img src="docs/screenshots/watch-channel.png" width="170"> | <img src="docs/screenshots/watch-talking.png" width="170"> |
+
+Screenshots are made by CI in the iOS and watchOS simulators with sample data (`scripts/screenshots.sh`, which runs the Debug build with `-demo -screen <name>`). They update automatically whenever the app code changes.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Devices
+        P1["iPhone<br/>(PushToTalk)"]
+        W1["Apple Watch"]
+        P2["Friend's iPhone"]
+    end
+    subgraph homeserv
+        PG["Pangolin tunnel<br/>squawk.strasserco.com"]
+        R["squawk-relay container<br/>Node 24 · SQLite"]
+        D[("/data<br/>squawk.db + audio/*.m4a")]
+    end
+    APNS["Apple Push<br/>Notification service"]
+
+    P1 -- "HTTPS upload + WebSocket" --> PG
+    W1 -- "HTTPS (polling while open)" --> PG
+    PG --> R
+    R --- D
+    R -- "PushToTalk / alert push" --> APNS
+    APNS --> P2
+    P2 -- "download audio, mark heard" --> PG
+    P1 -. "login handed over via WatchConnectivity" .-> W1
 ```
- iPhone ──┐  HTTPS upload / WebSocket      ┌──────────────────────┐   APNs (PushToTalk + alerts)
- Watch  ──┼──────────────────────────────▶ │ squawk-relay (Docker) │ ─────────────────────────────▶ other iPhones
-          │                                │ SQLite + /data/audio  │
-          └──────── via Pangolin ───────── └──────────────────────┘
+
+### What happens when you talk
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as You (iPhone or Watch)
+    participant R as Relay
+    participant APNs
+    actor B as Friend's iPhone
+
+    A->>A: Hold button, record AAC clip
+    A->>R: POST /api/channels/:id/messages (on release)
+    R->>R: Save audio, mark unheard for every other member
+    R-->>B: WebSocket "message" (if the app is open)
+    alt Friend is tuned in to this conversation
+        R->>APNs: pushtotalk push
+        APNs->>B: Wake app, system shows your name
+        B->>R: GET audio
+        B->>B: Plays hands-free, even when locked
+    else Any other conversation
+        R->>APNs: alert push with unheard badge
+        APNs->>B: Notification
+        B->>R: Pre-download audio into Unheard
+    end
+    B->>R: POST /api/messages/:id/heard (after it finishes playing)
+    R-->>A: WebSocket "listened"
 ```
 
 ## How it behaves
@@ -85,6 +161,7 @@ On first launch, enter your name, the relay address (`https://squawk.strasserco.
 Shared/        Models, API client, recorder/player, on-device message + audio store (both apps)
 Squawk/        iPhone app: PushToTalk controller, app model, SwiftUI views
 SquawkWatch/   watchOS app
+scripts/       Simulator screenshot renderer (CI)
 server/        Relay (Node 24, zero deps besides `ws`), Dockerfile, compose, tests
 project.yml    XcodeGen spec
 ```
