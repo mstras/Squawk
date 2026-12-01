@@ -1,0 +1,106 @@
+// Minimal APNs client (token auth, HTTP/2) with no third-party dependencies.
+import http2 from 'node:http2';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+
+const HOSTS = {
+  production: 'https://api.push.apple.com',
+  sandbox: 'https://api.sandbox.push.apple.com',
+};
+
+function b64url(input) {
+  return Buffer.from(input).toString('base64url');
+}
+
+export class APNs {
+  /**
+   * @param {{keyPath?: string, keyId?: string, teamId?: string, bundleId?: string, log?: Function}} opts
+   */
+  constructor({ keyPath, keyId, teamId, bundleId, log = console.log }) {
+    this.log = log;
+    this.bundleId = bundleId;
+    this.enabled = Boolean(keyPath && keyId && teamId && bundleId);
+    if (!this.enabled) {
+      log('[apns] disabled: set APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and APNS_BUNDLE_ID to enable pushes');
+      return;
+    }
+    this.key = crypto.createPrivateKey(fs.readFileSync(keyPath));
+    this.keyId = keyId;
+    this.teamId = teamId;
+    this.sessions = {};
+    this.jwt = null;
+    this.jwtIssuedAt = 0;
+  }
+
+  token() {
+    const now = Math.floor(Date.now() / 1000);
+    if (this.jwt && now - this.jwtIssuedAt < 50 * 60) return this.jwt;
+    const header = b64url(JSON.stringify({ alg: 'ES256', kid: this.keyId }));
+    const claims = b64url(JSON.stringify({ iss: this.teamId, iat: now }));
+    const signature = crypto
+      .sign('sha256', Buffer.from(`${header}.${claims}`), { key: this.key, dsaEncoding: 'ieee-p1363' })
+      .toString('base64url');
+    this.jwt = `${header}.${claims}.${signature}`;
+    this.jwtIssuedAt = now;
+    return this.jwt;
+  }
+
+  session(env) {
+    const existing = this.sessions[env];
+    if (existing && !existing.closed && !existing.destroyed) return existing;
+    const s = http2.connect(HOSTS[env]);
+    s.on('error', (err) => this.log(`[apns] ${env} session error: ${err.message}`));
+    s.on('goaway', () => s.close());
+    this.sessions[env] = s;
+    return s;
+  }
+
+  /**
+   * Send a push. Resolves to {status, reason}. Never rejects.
+   * kind: 'ptt' (PushToTalk wake-up) or 'alert' (regular notification).
+   */
+  send({ deviceToken, sandbox, kind, payload, collapseId }) {
+    if (!this.enabled) return Promise.resolve({ status: 0, reason: 'disabled' });
+    const env = sandbox ? 'sandbox' : 'production';
+    const headers = {
+      ':method': 'POST',
+      ':path': `/3/device/${deviceToken}`,
+      authorization: `bearer ${this.token()}`,
+      'apns-push-type': kind === 'ptt' ? 'pushtotalk' : 'alert',
+      'apns-topic': kind === 'ptt' ? `${this.bundleId}.voip-ptt` : this.bundleId,
+      'apns-priority': '10',
+      // PushToTalk pushes must not be stored for later; alerts may wait up to a day.
+      'apns-expiration': kind === 'ptt' ? '0' : String(Math.floor(Date.now() / 1000) + 86400),
+    };
+    if (collapseId) headers['apns-collapse-id'] = collapseId;
+    const body = JSON.stringify(payload);
+
+    return new Promise((resolve) => {
+      let req;
+      try {
+        req = this.session(env).request(headers);
+      } catch (err) {
+        resolve({ status: 0, reason: err.message });
+        return;
+      }
+      let status = 0;
+      let data = '';
+      req.setEncoding('utf8');
+      req.on('response', (h) => { status = h[':status']; });
+      req.on('data', (chunk) => { data += chunk; });
+      req.on('end', () => {
+        let reason;
+        try { reason = data ? JSON.parse(data).reason : undefined; } catch { reason = data; }
+        if (status !== 200) this.log(`[apns] ${kind} push -> ${status} ${reason ?? ''}`);
+        resolve({ status, reason });
+      });
+      req.on('error', (err) => resolve({ status: 0, reason: err.message }));
+      req.setTimeout(10000, () => { req.close(); resolve({ status: 0, reason: 'timeout' }); });
+      req.end(body);
+    });
+  }
+
+  close() {
+    for (const s of Object.values(this.sessions || {})) s.close();
+  }
+}

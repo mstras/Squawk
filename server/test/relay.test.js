@@ -1,0 +1,205 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import WebSocket from 'ws';
+import { createRelay } from '../src/server.js';
+import { APNs } from '../src/apns.js';
+
+const SECRET = 'test-secret';
+let relay, base, dataDir;
+const pushes = [];
+const fakeApns = {
+  enabled: true,
+  async send(p) { pushes.push(p); return { status: 200 }; },
+  close() {},
+};
+
+before(async () => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'squawk-'));
+  relay = createRelay({ dataDir, registrationSecret: SECRET, apns: fakeApns, log: () => {} });
+  await new Promise((r) => relay.server.listen(0, r));
+  base = `http://127.0.0.1:${relay.server.address().port}`;
+});
+after(async () => { await relay.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+
+async function api(method, p, { token, json, body, headers = {} } = {}) {
+  const res = await fetch(base + p, {
+    method,
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(json ? { 'content-type': 'application/json' } : {}),
+      ...headers,
+    },
+    body: json ? JSON.stringify(json) : body,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  return { status: res.status, data };
+}
+
+const register = async (name) => (await api('POST', '/api/register', { json: { name, secret: SECRET } })).data;
+const fakeAudio = () => Buffer.concat([Buffer.from('....ftypM4A '), crypto.randomBytes(200)]);
+const sendAudio = (token, channelId, extra = {}) => api('POST', `/api/channels/${channelId}/messages`, {
+  token, body: fakeAudio(), headers: { 'content-type': 'audio/mp4', 'x-duration-ms': '2400', ...extra },
+});
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('registration requires the server password', async () => {
+  const bad = await api('POST', '/api/register', { json: { name: 'Eve', secret: 'nope' } });
+  assert.equal(bad.status, 403);
+  const ok = await register('Alice');
+  assert.ok(ok.token);
+  assert.match(ok.user.inviteCode, /^[A-Z2-9]{6}$/);
+  assert.equal((await api('GET', '/api/me')).status, 401);
+});
+
+test('direct conversation: send, unheard queue, audio download, mark heard', async () => {
+  const a = await register('Alice');
+  const b = await register('Bob');
+
+  const contact = await api('POST', '/api/contacts', { token: a.token, json: { inviteCode: b.user.inviteCode.toLowerCase() } });
+  assert.equal(contact.status, 201);
+  assert.equal(contact.data.kind, 'direct');
+  assert.equal(contact.data.name, 'Bob');
+
+  // Adding again returns the same conversation, from either side.
+  const again = await api('POST', '/api/contacts', { token: b.token, json: { inviteCode: a.user.inviteCode } });
+  assert.equal(again.data.id, contact.data.id);
+  assert.equal(again.data.name, 'Alice');
+
+  // Bob listens on the websocket.
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/ws?token=${b.token}`);
+  const events = [];
+  ws.on('message', (d) => events.push(JSON.parse(d)));
+  await new Promise((r) => ws.on('open', r));
+
+  const sent = await sendAudio(a.token, contact.data.id);
+  assert.equal(sent.status, 201);
+  assert.equal(sent.data.senderName, 'Alice');
+  assert.equal(sent.data.durationMs, 2400);
+
+  await sleep(100);
+  const msgEvent = events.find((e) => e.type === 'message');
+  assert.equal(msgEvent.message.id, sent.data.id);
+  assert.equal(msgEvent.message.heard, false);
+
+  const unheard = await api('GET', '/api/messages/unheard', { token: b.token });
+  assert.deepEqual(unheard.data.map((m) => m.id), [sent.data.id]);
+  assert.equal((await api('GET', '/api/messages/unheard', { token: a.token })).data.length, 0);
+
+  const channels = await api('GET', '/api/channels', { token: b.token });
+  assert.equal(channels.data[0].unheard, 1);
+
+  const audio = await fetch(`${base}/api/messages/${sent.data.id}/audio`, { headers: { authorization: `Bearer ${b.token}` } });
+  assert.equal(audio.status, 200);
+  assert.equal(audio.headers.get('content-type'), 'audio/mp4');
+
+  const heard = await api('POST', `/api/messages/${sent.data.id}/heard`, { token: b.token });
+  assert.equal(heard.data.unheard, 0);
+  const history = await api('GET', `/api/channels/${contact.data.id}/messages`, { token: b.token });
+  assert.equal(history.data[0].heard, true);
+  ws.close();
+});
+
+test('idempotent upload with client message id', async () => {
+  const a = await register('Ann');
+  const b = await register('Ben');
+  const c = (await api('POST', '/api/contacts', { token: a.token, json: { inviteCode: b.user.inviteCode } })).data;
+  const id = crypto.randomUUID();
+  const one = await sendAudio(a.token, c.id, { 'x-message-id': id });
+  const two = await sendAudio(a.token, c.id, { 'x-message-id': id });
+  assert.equal(one.status, 201);
+  assert.equal(two.status, 200);
+  assert.equal((await api('GET', '/api/messages/unheard', { token: b.token })).data.length, 1);
+});
+
+test('group channel: join by code, fan-out, non-members blocked, leave', async () => {
+  const a = await register('Carol');
+  const b = await register('Dan');
+  const c = await register('Erin');
+  const outsider = await register('Mallory');
+
+  const group = (await api('POST', '/api/channels', { token: a.token, json: { name: 'Family' } })).data;
+  assert.equal(group.kind, 'group');
+  assert.match(group.joinCode, /^[A-Z2-9]{6}$/);
+  await api('POST', '/api/channels/join', { token: b.token, json: { joinCode: group.joinCode } });
+  await api('POST', '/api/channels/join', { token: c.token, json: { joinCode: group.joinCode } });
+
+  const sent = await sendAudio(a.token, group.id);
+  assert.equal(sent.status, 201);
+  for (const t of [b.token, c.token]) {
+    assert.equal((await api('GET', '/api/messages/unheard', { token: t })).data.length, 1);
+  }
+
+  assert.equal((await sendAudio(outsider.token, group.id)).status, 404);
+  assert.equal((await fetch(`${base}/api/messages/${sent.data.id}/audio`, { headers: { authorization: `Bearer ${outsider.token}` } })).status, 404);
+
+  assert.equal((await api('DELETE', `/api/channels/${group.id}`, { token: c.token })).status, 204);
+  assert.equal((await api('GET', '/api/messages/unheard', { token: c.token })).data.length, 0);
+});
+
+test('push routing: PTT push to tuned-in device, alert otherwise', async () => {
+  const a = await register('Faye');
+  const b = await register('Gus');
+  const c = (await api('POST', '/api/contacts', { token: a.token, json: { inviteCode: b.user.inviteCode } })).data;
+  const other = (await api('POST', '/api/channels', { token: b.token, json: { name: 'Other' } })).data;
+
+  await api('POST', '/api/devices', { token: b.token, json: {
+    deviceId: 'phone', platform: 'ios', apnsToken: 'alert-tok', pttToken: 'ptt-tok', pttChannelId: c.id, sandbox: true,
+  } });
+
+  pushes.length = 0;
+  await sendAudio(a.token, c.id);
+  await sleep(50);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].kind, 'ptt');
+  assert.equal(pushes[0].deviceToken, 'ptt-tok');
+  assert.equal(pushes[0].payload.activeSpeaker, 'Faye');
+
+  // Tuned to a different channel -> falls back to a regular notification.
+  await api('POST', '/api/devices', { token: b.token, json: {
+    deviceId: 'phone', platform: 'ios', pttToken: 'ptt-tok', pttChannelId: other.id, sandbox: true,
+  } });
+  pushes.length = 0;
+  await sendAudio(a.token, c.id);
+  await sleep(50);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].kind, 'alert');
+  assert.equal(pushes[0].deviceToken, 'alert-tok'); // kept from the earlier registration
+  assert.equal(pushes[0].payload.aps.badge, 2);
+});
+
+test('retention sweep keeps unheard and removes old heard messages', async () => {
+  const a = await register('Hal');
+  const b = await register('Ivy');
+  const c = (await api('POST', '/api/contacts', { token: a.token, json: { inviteCode: b.user.inviteCode } })).data;
+  const m1 = (await sendAudio(a.token, c.id)).data;
+  const m2 = (await sendAudio(a.token, c.id)).data;
+  await api('POST', `/api/messages/${m1.id}/heard`, { token: b.token });
+
+  // Age both messages by 60 days.
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dataDir, 'squawk.db'));
+  db.prepare('UPDATE messages SET created_at = created_at - ? WHERE id IN (?, ?)').run(60 * 86400000, m1.id, m2.id);
+  db.close();
+
+  relay.sweep();
+  const history = (await api('GET', `/api/channels/${c.id}/messages`, { token: b.token })).data.map((m) => m.id);
+  assert.deepEqual(history, [m2.id]);
+});
+
+test('APNs JWT is a valid ES256 signature', () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const keyPath = path.join(dataDir, 'key.p8');
+  fs.writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const apns = new APNs({ keyPath, keyId: 'KEY123', teamId: 'TEAM123', bundleId: 'com.example', log: () => {} });
+  const [h, c, s] = apns.token().split('.');
+  assert.deepEqual(JSON.parse(Buffer.from(h, 'base64url')), { alg: 'ES256', kid: 'KEY123' });
+  assert.equal(JSON.parse(Buffer.from(c, 'base64url')).iss, 'TEAM123');
+  const ok = crypto.verify('sha256', Buffer.from(`${h}.${c}`), { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(s, 'base64url'));
+  assert.ok(ok);
+});

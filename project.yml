@@ -1,0 +1,82 @@
+name: Squawk
+options:
+  bundleIdPrefix: com.strasserco
+  deploymentTarget:
+    iOS: "17.0"
+    watchOS: "10.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+
+settings:
+  base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    # Set this to your Apple Developer Team ID (or pick the team in Xcode's Signing tab).
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  Squawk:
+    type: application
+    platform: iOS
+    sources:
+      - path: Squawk
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.strasserco.squawk
+        PRODUCT_NAME: Squawk
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: Squawk/Squawk.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Squawk
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Squawk uses the microphone to record what you say while you hold the talk button.
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+    info:
+      path: Squawk/Info.plist
+      properties:
+        UIBackgroundModes:
+          - push-to-talk
+          - remote-notification
+          - audio
+    dependencies:
+      - target: SquawkWatch
+      - sdk: PushToTalk.framework
+
+  SquawkWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - path: SquawkWatch
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.strasserco.squawk.watchkitapp
+        PRODUCT_NAME: Squawk
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Squawk
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.strasserco.squawk
+        INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp: NO
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Squawk uses the microphone to record what you say while you hold the talk button.
+        SKIP_INSTALL: YES
+    info:
+      path: SquawkWatch/Info.plist
+      properties:
+        WKApplication: true
+
+schemes:
+  Squawk:
+    build:
+      targets:
+        Squawk: all
+        SquawkWatch: all
+    run:
+      config: Debug
+    archive:
+      config: Release

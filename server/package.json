@@ -1,0 +1,17 @@
+{
+  "name": "squawk-relay",
+  "version": "1.0.0",
+  "description": "Self-hosted push-to-talk relay for the Squawk iOS/watchOS app",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
