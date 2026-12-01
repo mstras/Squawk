@@ -4,8 +4,14 @@ import { APNs } from './apns.js';
 const env = process.env;
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
+if (!env.REGISTRATION_SECRET) {
+  log('[squawk] REGISTRATION_SECRET is not set. Set it in the compose file (it is the password people enter in the app).');
+  process.exit(1);
+}
+
 const apns = new APNs({
-  keyPath: env.APNS_KEY_PATH,
+  keyPem: env.APNS_KEY,
+  keyPath: env.APNS_KEY_PATH ?? '/keys/AuthKey.p8',
   keyId: env.APNS_KEY_ID,
   teamId: env.APNS_TEAM_ID,
   bundleId: env.APNS_BUNDLE_ID,

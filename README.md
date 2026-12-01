@@ -111,28 +111,53 @@ Messages are recorded while you hold the button and sent when you let go. Like t
    - `com.strasserco.squawk.watchkitapp`
 2. Under **Keys**, create a key with **Apple Push Notifications service (APNs)** enabled. Download the `AuthKey_XXXXXXXXXX.p8` and note the **Key ID** and your **Team ID**.
 
-## 2. Run the relay on homeserv
+## 2. Run the relay (Docker Compose)
+
+The relay is one Compose stack: [`docker-compose.yml`](docker-compose.yml) at the root of this repo.
+
+**With Dockhand:** create a stack, paste in `docker-compose.yml`, and set the values below as stack variables, or type them straight into the `environment:` section. Then deploy.
+
+**From the command line:**
 
 ```bash
 mkdir -p /mnt/two/Containers/squawk-relay && cd /mnt/two/Containers/squawk-relay
-# copy server/docker-compose.yml and server/.env.example here
-cp .env.example .env              # set REGISTRATION_SECRET and the APNS_* values
-cp ~/Downloads/AuthKey_XXXXXXXXXX.p8 ./AuthKey.p8
+curl -fsSLO https://raw.githubusercontent.com/mstras/Squawk/main/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/mstras/Squawk/main/.env.example -o .env
+nano .env                      # set REGISTRATION_SECRET and the APNS_* values
+# (Private repo? The curl lines need a token, so copy the two files over instead.)
 docker compose up -d
-curl localhost:8787/healthz       # {"ok":true}
+docker compose logs -f         # look for "push enabled" and "relay listening on :8787"
 ```
 
-CI publishes the image to `ghcr.io/mstras/squawk-relay:latest` on every push to `main`. If the package is private, either `docker login ghcr.io` on homeserv or make the package public in GitHub → Packages. You can also build it locally: `docker build -t ghcr.io/mstras/squawk-relay:latest server/`.
+| Setting | Required | Purpose |
+|---|:---:|---|
+| `REGISTRATION_SECRET` | yes | Password people type in the app to create an account. The stack refuses to start without it. |
+| `APNS_KEY_ID`, `APNS_TEAM_ID` | for push | From developer.apple.com > Keys |
+| `APNS_KEY` | for push | Contents of the `.p8` key. Paste it as-is, on one line, or just the base64 body. Or leave it empty and put the file at `keys/AuthKey.p8`. |
+| `APNS_BUNDLE_ID` | | Defaults to `com.strasserco.squawk` |
+| `SQUAWK_VERSION` | | Image tag, e.g. `1.0.0` to pin a release (default `latest`) |
+| `SQUAWK_DIR` | | Host folder for data and keys (default `/mnt/two/Containers/squawk-relay`) |
+| `SQUAWK_PORT` | | Host port (default `8787`) |
+| `HEARD_RETENTION_DAYS` / `UNHEARD_RETENTION_DAYS` | | Audio retention (defaults 30 / 90) |
+| `PUID` / `PGID` | | Owner of files in the data folder (default 1000:1000) |
+
+Without the `APNS_*` values the relay still runs and the app works while it's open. Messages just won't ring or auto-play when the phone is locked, and the log says which value is missing.
+
+What lives on the host:
+
+```
+/mnt/two/Containers/squawk-relay/
+├── data/        squawk.db + audio/*.m4a   (back this up)
+└── keys/        AuthKey.p8 (only if you're not using APNS_KEY)
+```
+
+The image is `ghcr.io/mstras/squawk-relay`, built by CI for amd64 and arm64. If the package is private, either run `docker login ghcr.io` on homeserv or make the package public in GitHub > Packages. To build from source instead:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
 
 Expose it through Pangolin, for example `squawk.strasserco.com → 192.168.50.229:8787`. The app uses a WebSocket at `/ws`, which Pangolin passes through.
-
-| Variable | Purpose |
-|---|---|
-| `REGISTRATION_SECRET` | Password people type in the app to create an account. Only people you give it to can join. |
-| `APNS_KEY_PATH`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID` | Push credentials. Without them the app still works while open, but nothing rings or plays in the background. |
-| `HEARD_RETENTION_DAYS` / `UNHEARD_RETENTION_DAYS` | Audio retention (defaults 30 / 90). |
-
-Data lives in `./data` (`squawk.db` plus `audio/*.m4a`). Back up that folder.
 
 Debug builds (run from Xcode) register as **sandbox** APNs devices. TestFlight and App Store builds register as **production**. The relay picks the right APNs host per device, so both can share one relay.
 
@@ -162,7 +187,8 @@ Shared/        Models, API client, recorder/player, on-device message + audio st
 Squawk/        iPhone app: PushToTalk controller, app model, SwiftUI views
 SquawkWatch/   watchOS app
 scripts/       Simulator screenshot renderer (CI)
-server/        Relay (Node 24, zero deps besides `ws`), Dockerfile, compose, tests
+server/        Relay source (Node 24, only dependency is `ws`), Dockerfile, tests
+docker-compose.yml        Relay stack (paste into Dockhand)
 project.yml    XcodeGen spec
 ```
 

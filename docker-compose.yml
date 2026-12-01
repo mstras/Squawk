@@ -1,0 +1,50 @@
+# Squawk relay: push-to-talk server for the Squawk iPhone and Apple Watch apps.
+#
+# Paste this into Dockhand (or run `docker compose up -d` next to it), then fill in the
+# values below, either directly here or in a .env file / Dockhand stack variables.
+# Only REGISTRATION_SECRET is required; push needs the four APNS_* values.
+
+name: squawk
+
+services:
+  squawk-relay:
+    image: ghcr.io/mstras/squawk-relay:${SQUAWK_VERSION:-latest}
+    container_name: squawk-relay
+    restart: unless-stopped
+    ports:
+      - "${SQUAWK_PORT:-8787}:8787"
+    environment:
+      # Password people type in the app to create an account on your relay. Make it long.
+      REGISTRATION_SECRET: ${REGISTRATION_SECRET:?Set REGISTRATION_SECRET to the password people will enter in the app}
+
+      # Apple Push Notification service, from developer.apple.com > Keys.
+      # Without these the app still works while open, but won't ring or play when locked.
+      APNS_KEY_ID: ${APNS_KEY_ID:-}            # 10-character Key ID
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}          # 10-character Team ID
+      APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-com.strasserco.squawk}
+      # Paste the contents of AuthKey_XXXXXXXXXX.p8 (line breaks optional),
+      # or leave empty and drop the file in ./keys/AuthKey.p8 instead.
+      APNS_KEY: ${APNS_KEY:-}
+
+      # How long audio is kept. Unheard messages are kept longer so nothing gets lost.
+      HEARD_RETENTION_DAYS: ${HEARD_RETENTION_DAYS:-30}
+      UNHEARD_RETENTION_DAYS: ${UNHEARD_RETENTION_DAYS:-90}
+
+      # Owner of the files in the data folder.
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-America/New_York}
+    volumes:
+      - ${SQUAWK_DIR:-/mnt/two/Containers/squawk-relay}/data:/data
+      - ${SQUAWK_DIR:-/mnt/two/Containers/squawk-relay}/keys:/keys:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

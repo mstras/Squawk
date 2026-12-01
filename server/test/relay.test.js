@@ -203,3 +203,28 @@ test('APNs JWT is a valid ES256 signature', () => {
   const ok = crypto.verify('sha256', Buffer.from(`${h}.${c}`), { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(s, 'base64url'));
   assert.ok(ok);
 });
+
+test('APNs key can be pasted inline in any common shape', () => {
+  const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const body = pem.split('\n').filter((l) => l && !l.startsWith('-----')).join('');
+  const shapes = {
+    multiline: pem,
+    escaped: pem.replace(/\n/g, '\\n'),
+    oneLineWithSpaces: pem.replace(/\n/g, ' '),
+    bareBody: body,
+  };
+  for (const [name, keyPem] of Object.entries(shapes)) {
+    const apns = new APNs({ keyPem, keyId: 'K', teamId: 'T', bundleId: 'com.example', log: () => {} });
+    assert.ok(apns.enabled, `${name} should enable push`);
+  }
+});
+
+test('APNs stays disabled (no crash) when the key is missing or bad', () => {
+  const logs = [];
+  const missing = new APNs({ keyPath: '/nonexistent/AuthKey.p8', keyId: 'K', teamId: 'T', bundleId: 'b', log: (m) => logs.push(m) });
+  assert.equal(missing.enabled, false);
+  const bad = new APNs({ keyPem: 'not a key', keyId: 'K', teamId: 'T', bundleId: 'b', log: (m) => logs.push(m) });
+  assert.equal(bad.enabled, false);
+  assert.ok(logs.some((l) => l.includes('push disabled')));
+});

@@ -42,7 +42,27 @@ jobs:
             type=sha,format=long,prefix=
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-      - name: Build (and push on main / version tags)
+      - name: Smoke-test the image with the compose file
+        working-directory: .
+        run: |
+          docker build -t squawk-relay:local server
+          mkdir -p /tmp/squawk/data /tmp/squawk/keys && sudo chown -R root:root /tmp/squawk
+          openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt > /tmp/test.p8
+          export REGISTRATION_SECRET=ci-secret SQUAWK_DIR=/tmp/squawk APNS_KEY_ID=ABC123DEFG APNS_TEAM_ID=TEAM123456
+          export APNS_KEY="$(tr '\n' ' ' < /tmp/test.p8)"
+          docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --no-build
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' squawk-relay)" = healthy ] && break; sleep 2
+          done
+          docker logs squawk-relay
+          curl -fsS localhost:8787/healthz
+          curl -fsS -X POST localhost:8787/api/register -H 'content-type: application/json' \
+            -d '{"name":"CI","secret":"ci-secret"}' | grep -q token
+          docker logs squawk-relay 2>&1 | grep -q "push enabled"
+          stat -c '%u:%g %n' /tmp/squawk/data /tmp/squawk/data/squawk.db
+          [ "$(stat -c '%u' /tmp/squawk/data/squawk.db)" = 1000 ]
+          docker compose -f docker-compose.yml -f docker-compose.build.yml down
+
         uses: docker/build-push-action@v6
         with:
           context: server

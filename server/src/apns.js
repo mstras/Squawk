@@ -12,19 +12,45 @@ function b64url(input) {
   return Buffer.from(input).toString('base64url');
 }
 
+/**
+ * Accepts the .p8 key pasted into an env var: real newlines, literal "\n" sequences,
+ * or the bare base64 body without BEGIN/END lines.
+ */
+export function normalizePem(raw) {
+  const body = String(raw)
+    .replace(/\\n/g, '\n')
+    .replace(/-----(BEGIN|END)[A-Z ]*-----/g, '')
+    .replace(/[^A-Za-z0-9+/=]/g, '');
+  return `-----BEGIN PRIVATE KEY-----\n${body.match(/.{1,64}/g)?.join('\n') ?? ''}\n-----END PRIVATE KEY-----\n`;
+}
+
 export class APNs {
   /**
-   * @param {{keyPath?: string, keyId?: string, teamId?: string, bundleId?: string, log?: Function}} opts
+   * @param {{keyPem?: string, keyPath?: string, keyId?: string, teamId?: string, bundleId?: string, log?: Function}} opts
+   *   keyPem: the .p8 contents (wins over keyPath); keyPath: path to the .p8 file.
    */
-  constructor({ keyPath, keyId, teamId, bundleId, log = console.log }) {
+  constructor({ keyPem, keyPath, keyId, teamId, bundleId, log = console.log }) {
     this.log = log;
     this.bundleId = bundleId;
-    this.enabled = Boolean(keyPath && keyId && teamId && bundleId);
-    if (!this.enabled) {
-      log('[apns] disabled: set APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and APNS_BUNDLE_ID to enable pushes');
+    this.enabled = false;
+
+    let pem = keyPem?.trim() ? normalizePem(keyPem) : null;
+    if (!pem && keyPath) {
+      try { pem = fs.readFileSync(keyPath, 'utf8'); } catch { log(`[apns] no key file at ${keyPath}`); }
+    }
+    const missing = [!pem && 'APNS_KEY (or a key file)', !keyId && 'APNS_KEY_ID', !teamId && 'APNS_TEAM_ID', !bundleId && 'APNS_BUNDLE_ID'].filter(Boolean);
+    if (missing.length) {
+      log(`[apns] push disabled (missing ${missing.join(', ')}); the app still works while open`);
       return;
     }
-    this.key = crypto.createPrivateKey(fs.readFileSync(keyPath));
+    try {
+      this.key = crypto.createPrivateKey(pem);
+    } catch (err) {
+      log(`[apns] push disabled: could not read the APNs key (${err.message})`);
+      return;
+    }
+    this.enabled = true;
+    log(`[apns] push enabled (key ${keyId}, topic ${bundleId})`);
     this.keyId = keyId;
     this.teamId = teamId;
     this.sessions = {};

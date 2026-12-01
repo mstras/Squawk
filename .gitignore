@@ -12,6 +12,6 @@ SquawkWatch/Info.plist
 # Relay
 server/node_modules/
 server/data/
-server/.env
+.env
 *.p8
 .DS_Store
