@@ -45,7 +45,7 @@ struct ChannelView: View {
                         .foregroundStyle(.black)
                         Button("Mark heard") { model.markAllHeard(in: channelId) }
                             .buttonStyle(.bordered)
-                            .tint(.secondary)
+                            .tint(.gray)
                             .foregroundStyle(.primary)
                     }
                 }
