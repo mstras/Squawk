@@ -17,8 +17,10 @@
 - Clean up audio files if message insertion fails, sweep orphaned `.m4a` files, add `PRAGMA busy_timeout = 5000`, cap `X-Duration-Ms` (`180s`), and handle audio read stream errors/aborts safely.
 - Send WebSocket bearer tokens via `Authorization` header instead of `?token=`, share Keychain `CredentialStore` across iOS and watchOS, deactivate `AVAudioSession` after in-app recording/playback, coordinate `AppModel` and `PTTController` audio playback, guard background PTT downloads with a `UIBackgroundTaskIdentifier` + fallback notification, offload `LocalStore` persistence to a background queue, isolate `-demo` storage, and clean up Watch temp files and idle timers.
 
-## v1.2.0
+### CI
 - Updated GitHub Actions workflows to Node 24-native action majors (#1) and refreshed simulator screenshots.
+
+_v1.2.0 was withdrawn; its changes ship in v1.3.0._
 
 ## v1.1.0
 - Self-hosted Docker Compose stack at repo root (`docker-compose.yml` + `docker-compose.build.yml`) with inline `APNS_KEY` support and `PUID`/`PGID` entrypoint.
