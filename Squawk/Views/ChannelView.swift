@@ -4,17 +4,23 @@ struct ChannelView: View {
     @EnvironmentObject private var model: AppModel
     let channelId: String
     @State private var showInfo = false
+    @State private var confirmSwitch = false
 
     private var channel: Channel? { model.channel(channelId) }
     private var messages: [VoiceMessage] { model.messagesByChannel[channelId] ?? [] }
+    private var pending: [PendingUpload] { model.pendingByChannel[channelId] ?? [] }
     private var unheardHere: Int { model.unheardCount(in: channelId) }
     private var isTuned: Bool { model.tunedChannelId == channelId }
+    private var tunedElsewhere: Channel? {
+        guard let tuned = model.tunedChannelId, tuned != channelId else { return nil }
+        return model.channel(tuned)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 List {
-                    if messages.isEmpty {
+                    if messages.isEmpty && pending.isEmpty {
                         ContentUnavailableView("No messages yet",
                                                systemImage: "waveform",
                                                description: Text("Hold the button below and talk."))
@@ -25,16 +31,24 @@ struct ChannelView: View {
                             .id(message.id)
                             .listRowSeparator(.hidden)
                     }
+                    ForEach(pending) { item in
+                        PendingUploadRow(item: item, isSending: model.sendingPendingIds.contains(item.id))
+                            .id(item.id)
+                            .listRowSeparator(.hidden)
+                    }
                 }
                 .listStyle(.plain)
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: messages.last?.id) { _, id in
                     if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
                 }
+                .onChange(of: pending.last?.id) { _, id in
+                    if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
+                }
                 .task(id: messages.count) {
                     // Wait one layout pass so the list knows its row heights, then jump to the newest message.
                     try? await Task.sleep(nanoseconds: 150_000_000)
-                    if let id = messages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                    if let id = pending.last?.id ?? messages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
                 }
             }
 
@@ -61,12 +75,18 @@ struct ChannelView: View {
                 if let channel, model.pttAvailable {
                     Toggle(isOn: Binding(
                         get: { isTuned },
-                        set: { $0 ? model.tune(to: channel) : model.untune() }
+                        set: { enable in
+                            if enable {
+                                if tunedElsewhere != nil { confirmSwitch = true }
+                                else { model.tune(to: channel) }
+                            } else {
+                                model.untune()
+                            }
+                        }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Walkie-talkie mode").font(.subheadline.bold())
-                            Text(isTuned ? "Messages play automatically, even when locked."
-                                         : "Turn on to hear \(channel.name) hands-free and talk from the Lock Screen.")
+                            Text(walkieCaption(for: channel))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -86,9 +106,24 @@ struct ChannelView: View {
             }
         }
         .sheet(isPresented: $showInfo) { if let channel { GroupInfoView(channel: channel) } }
+        .confirmationDialog("Switch walkie-talkie to \(channel?.name ?? "")?", isPresented: $confirmSwitch, titleVisibility: .visible) {
+            Button("Switch to \(channel?.name ?? "")") {
+                if let channel { model.tune(to: channel) }
+            }
+        } message: {
+            if let other = tunedElsewhere {
+                Text("You're currently tuned in to \(other.name). Only one conversation can play hands-free at a time.")
+            }
+        }
         .task { await model.loadMessages(for: channelId) }
         .onAppear { model.openChannelId = nil; currentOpen = channelId }
         .onDisappear { if currentOpen == channelId { currentOpen = nil } }
+    }
+
+    private func walkieCaption(for channel: Channel) -> String {
+        if isTuned { return "Messages play automatically, even when locked." }
+        if let other = tunedElsewhere { return "Currently tuned in to \(other.name). Turn on to switch hands-free listening." }
+        return "Turn on to hear \(channel.name) hands-free and talk from the Lock Screen."
     }
 
     /// Tracks which conversation is on screen so new messages there can auto-play.
@@ -104,6 +139,14 @@ struct MessageRow: View {
     let isMine: Bool
 
     private var isPlaying: Bool { model.playingMessageId == message.id }
+    private var progress: Double? { isPlaying ? model.playingProgress : nil }
+
+    private var durationText: String {
+        guard isPlaying else { return message.seconds.durationLabel }
+        let elapsed = Int((Double(message.durationMs) / 1000 * model.playingProgress).rounded(.down))
+        let elapsedLabel = elapsed >= 60 ? String(format: "%d:%02d", elapsed / 60, elapsed % 60) : "\(elapsed)s"
+        return "\(elapsedLabel) / \(message.seconds.durationLabel)"
+    }
 
     var body: some View {
         HStack {
@@ -116,8 +159,8 @@ struct MessageRow: View {
                     VStack(alignment: .leading, spacing: 2) {
                         if !isMine { Text(message.senderName).font(.caption.bold()) }
                         HStack(spacing: 6) {
-                            Waveform(seed: message.id, progressing: isPlaying)
-                            Text(message.seconds.durationLabel).font(.caption.monospacedDigit())
+                            Waveform(levels: message.waveform, seed: message.id, progress: progress)
+                            Text(durationText).font(.caption.monospacedDigit())
                         }
                         Text(message.date.formatted(date: .omitted, time: .shortened))
                             .font(.caption2).foregroundStyle(.secondary)
@@ -136,20 +179,70 @@ struct MessageRow: View {
     }
 }
 
-/// Decorative waveform derived from the message id so it's stable between launches.
-struct Waveform: View {
-    let seed: String
-    var progressing = false
+struct PendingUploadRow: View {
+    @EnvironmentObject private var model: AppModel
+    let item: PendingUpload
+    let isSending: Bool
 
     var body: some View {
-        let bars = seed.unicodeScalars.prefix(18).map { CGFloat(($0.value * 7) % 13 + 3) }
-        HStack(spacing: 2) {
-            ForEach(Array(bars.enumerated()), id: \.offset) { _, h in
-                Capsule().frame(width: 2.5, height: h)
+        HStack {
+            Spacer(minLength: 60)
+            Button {
+                if !isSending { model.retryUpload(item) }
+            } label: {
+                HStack(spacing: 10) {
+                    if isSending {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.orange)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Waveform(levels: item.waveform, seed: item.id)
+                            Text(item.seconds.durationLabel).font(.caption.monospacedDigit())
+                        }
+                        Text(isSending ? "Sending…" : "Not sent · Tap to retry")
+                            .font(.caption2)
+                            .foregroundStyle(isSending ? Color.secondary : Color.orange)
+                    }
+                }
+                .padding(10)
+                .background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+            }
+            .buttonStyle(.plain)
+            .swipeActions {
+                Button(role: .destructive) { model.discardPending(item) } label: {
+                    Label("Delete", systemImage: "trash")
+                }
             }
         }
-        .frame(height: 16)
-        .opacity(progressing ? 1 : 0.6)
+    }
+}
+
+/// Waveform derived from recorded peak buckets (or message id fallback for older clips).
+struct Waveform: View {
+    var levels: [Int]? = nil
+    let seed: String
+    var progress: Double? = nil
+
+    var body: some View {
+        let bars: [CGFloat] = {
+            if let levels, !levels.isEmpty {
+                return levels.prefix(18).map { CGFloat(max(3, min(18, ($0 * 15) / 100 + 3))) }
+            }
+            return seed.unicodeScalars.prefix(18).map { CGFloat(($0.value * 7) % 13 + 3) }
+        }()
+        let filledCount = progress.map { Int((Double(bars.count) * $0).rounded(.up)) } ?? 0
+        HStack(spacing: 2) {
+            ForEach(Array(bars.enumerated()), id: \.offset) { idx, h in
+                Capsule()
+                    .fill(progress != nil && idx < filledCount ? Color.yellow : Color.primary.opacity(progress != nil ? 0.3 : 0.65))
+                    .frame(width: 2.5, height: h)
+            }
+        }
+        .frame(height: 18)
     }
 }
 

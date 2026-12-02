@@ -83,8 +83,20 @@ struct APIClient {
         try await APIClient(baseURL: server, token: nil).json("POST", "api/register", ["name": name, "secret": secret])
     }
 
+    static func recover(server: URL, inviteCode: String, recoveryCode: String, secret: String) async throws -> RegisterResponse {
+        try await APIClient(baseURL: server, token: nil).json("POST", "api/recover", [
+            "inviteCode": inviteCode,
+            "recoveryCode": recoveryCode,
+            "secret": secret,
+        ])
+    }
+
     func me() async throws -> User { try await json("GET", "api/me") }
     func rename(_ name: String) async throws -> User { try await json("PATCH", "api/me", ["name": name]) }
+    func createRecoveryCode() async throws -> String {
+        let r: RecoveryResponse = try await json("POST", "api/me/recovery")
+        return r.recoveryCode
+    }
     func deleteAccount() async throws { try await raw("DELETE", "api/me") }
 
     func registerDevice(id: String, platform: String, apnsToken: String?, pttToken: String?, pttChannelId: String?, clearPTT: Bool = false, sandbox: Bool) async throws {
@@ -133,11 +145,14 @@ struct APIClient {
         try await perform(makeRequest("GET", "api/messages/\(messageId)/audio"))
     }
 
-    func upload(channelId: String, file: URL, durationMs: Int, messageId: String) async throws -> VoiceMessage {
+    func upload(channelId: String, file: URL, durationMs: Int, messageId: String, waveform: [Int] = []) async throws -> VoiceMessage {
         var request = makeRequest("POST", "api/channels/\(channelId)/messages")
         request.setValue("audio/mp4", forHTTPHeaderField: "Content-Type")
         request.setValue(String(durationMs), forHTTPHeaderField: "X-Duration-Ms")
         request.setValue(messageId, forHTTPHeaderField: "X-Message-Id")
+        if !waveform.isEmpty {
+            request.setValue(waveform.map(String.init).joined(separator: ","), forHTTPHeaderField: "X-Waveform")
+        }
         request.timeoutInterval = 60
         let data = try await perform(request, body: try Data(contentsOf: file))
         return try Self.decoder.decode(VoiceMessage.self, from: data)

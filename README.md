@@ -27,7 +27,7 @@ A self-hosted replacement for the Apple Watch **Walkie-Talkie** app that Apple r
 | Add contact | Settings | Sign in |
 |:---:|:---:|:---:|
 | <img src="docs/screenshots/iphone-add.png" width="230"> | <img src="docs/screenshots/iphone-settings.png" width="230"> | <img src="docs/screenshots/iphone-onboarding.png" width="230"> |
-| Share your invite code, or enter theirs | Profile, auto-play, relay status, sign out | First launch: name, relay address, server password |
+| Share your invite code, or enter theirs | Profile, recovery key, auto-play, relay status, sign out | First launch: create a new account or sign back in with a recovery key |
 
 ### Apple Watch
 
@@ -135,7 +135,7 @@ docker compose logs -f         # look for "push enabled" and "relay listening on
 | `APNS_KEY_ID`, `APNS_TEAM_ID` | for push | From developer.apple.com > Keys |
 | `APNS_KEY` | for push | Contents of the `.p8` key. Paste it as-is, on one line, or just the base64 body. Or leave it empty and put the file at `keys/AuthKey.p8`. |
 | `APNS_BUNDLE_ID` | | Defaults to `com.strasserco.squawk` |
-| `SQUAWK_VERSION` | | Image tag, e.g. `1.2.0` to pin a release (default `latest`) |
+| `SQUAWK_VERSION` | | Image tag, e.g. `1.3.0` to pin a release (default `latest`) |
 | `SQUAWK_DIR` | | Host folder for data and keys (default `/mnt/two/Containers/squawk-relay`) |
 | `SQUAWK_PORT` | | Host port (default `8787`) |
 | `HEARD_RETENTION_DAYS` / `UNHEARD_RETENTION_DAYS` | | Audio retention (defaults 30 / 90) |
@@ -192,4 +192,4 @@ docker-compose.yml        Relay stack (paste into Dockhand)
 project.yml    XcodeGen spec
 ```
 
-Relay API, all under `Authorization: Bearer <token>`: `POST /api/register`, `GET/PATCH/DELETE /api/me`, `POST /api/devices`, `GET /api/channels`, `POST /api/contacts`, `POST /api/channels`, `POST /api/channels/join`, `DELETE /api/channels/:id`, `GET|POST /api/channels/:id/messages`, `GET /api/messages/unheard`, `GET /api/messages/:id/audio`, `POST /api/messages/:id/heard`, `POST /api/channels/:id/heard`, `WS /ws?token=`.
+Relay API, all under `Authorization: Bearer <token>` except `/api/register` and `/api/recover`: `POST /api/register`, `POST /api/recover`, `GET/PATCH/DELETE /api/me`, `POST /api/me/recovery`, `POST /api/devices`, `GET /api/channels`, `POST /api/contacts`, `POST /api/channels`, `POST /api/channels/join`, `DELETE /api/channels/:id`, `GET|POST /api/channels/:id/messages`, `GET /api/messages/unheard`, `GET /api/messages/:id/audio`, `POST /api/messages/:id/heard`, `POST /api/channels/:id/heard`, `WS /ws`.

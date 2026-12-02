@@ -97,6 +97,8 @@ export function createRelay({
     userByInvite: db.prepare('SELECT * FROM users WHERE invite_code = ?'),
     insertUser: db.prepare('INSERT INTO users (id, name, token_hash, invite_code, created_at) VALUES (?, ?, ?, ?, ?)'),
     renameUser: db.prepare('UPDATE users SET name = ? WHERE id = ?'),
+    setRecoveryHash: db.prepare('UPDATE users SET recovery_hash = ? WHERE id = ?'),
+    rotateToken: db.prepare('UPDATE users SET token_hash = ? WHERE id = ?'),
     deleteUser: db.prepare('DELETE FROM users WHERE id = ?'),
 
     upsertDevice: db.prepare(`
@@ -135,7 +137,7 @@ export function createRelay({
       FROM channels c JOIN members m ON m.channel_id = c.id
       WHERE m.user_id = ?`),
 
-    insertMessage: db.prepare('INSERT INTO messages (id, channel_id, sender_id, duration_ms, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+    insertMessage: db.prepare('INSERT INTO messages (id, channel_id, sender_id, duration_ms, mime, size, waveform, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
     insertDelivery: db.prepare('INSERT OR IGNORE INTO deliveries (message_id, user_id, heard_at) VALUES (?, ?, NULL)'),
     message: db.prepare('SELECT * FROM messages WHERE id = ?'),
     messagesInChannel: db.prepare(`
@@ -192,7 +194,23 @@ export function createRelay({
     };
   }
 
+  function parseWaveform(raw) {
+    if (!raw) return null;
+    try {
+      const list = Array.isArray(raw) ? raw : String(raw).trim().startsWith('[') ? JSON.parse(raw) : String(raw).split(',');
+      if (!Array.isArray(list)) return null;
+      const clean = list.slice(0, 32).map((n) => Math.max(0, Math.min(100, Math.round(Number(n))))).filter(Number.isFinite);
+      return clean.length ? clean : null;
+    } catch {
+      return null;
+    }
+  }
+
   function messageView(m) {
+    let waveform = null;
+    if (m.waveform) {
+      try { waveform = JSON.parse(m.waveform); } catch { waveform = null; }
+    }
     return {
       id: m.id,
       channelId: m.channel_id,
@@ -201,6 +219,7 @@ export function createRelay({
       durationMs: m.duration_ms,
       mime: m.mime,
       size: m.size,
+      waveform,
       createdAt: m.created_at,
       heard: m.heard_at !== null && m.heard_at !== undefined,
     };
@@ -308,9 +327,9 @@ export function createRelay({
     return q.channel.get(id);
   });
 
-  const storeMessage = tx((id, channel, sender, durationMs, mime, size) => {
+  const storeMessage = tx((id, channel, sender, durationMs, mime, size, waveform) => {
     const ts = now();
-    q.insertMessage.run(id, channel.id, sender.id, durationMs, mime, size, ts);
+    q.insertMessage.run(id, channel.id, sender.id, durationMs, mime, size, waveform ? JSON.stringify(waveform) : null, ts);
     for (const m of q.members.all(channel.id)) if (m.id !== sender.id) q.insertDelivery.run(id, m.id);
     return q.message.get(id);
   });
@@ -391,7 +410,39 @@ export function createRelay({
       return send(res, 201, { token, user: { id, name, inviteCode: user.invite_code } });
     }
 
+    if (method === 'POST' && pathname === '/api/recover') {
+      const ip = clientIp(req);
+      checkRegisterRateLimit(ip);
+      const body = await readJson(req);
+      if (!safeEqual(body.secret ?? '', registrationSecret)) {
+        recordRegisterFailure(ip);
+        throw new HttpError(403, 'Wrong server password');
+      }
+      const inviteCode = String(body.inviteCode ?? '').trim().toUpperCase();
+      const recoveryCode = String(body.recoveryCode ?? '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      const user = inviteCode ? q.userByInvite.get(inviteCode) : null;
+      if (!user || !user.recovery_hash || !recoveryCode || !safeEqual(sha256(recoveryCode), user.recovery_hash)) {
+        recordRegisterFailure(ip);
+        throw new HttpError(403, 'Invalid invite code or recovery key');
+      }
+      const token = crypto.randomBytes(32).toString('base64url');
+      q.rotateToken.run(sha256(token), user.id);
+      const userSockets = sockets.get(user.id);
+      if (userSockets) {
+        for (const ws of userSockets) ws.close(4002, 'Session rotated');
+        sockets.delete(user.id);
+      }
+      return send(res, 200, { token, user: { id: user.id, name: user.name, inviteCode: user.invite_code } });
+    }
+
     const me = auth(req);
+
+    if (pathname === '/api/me/recovery' && method === 'POST') {
+      const raw = code(16);
+      q.setRecoveryHash.run(sha256(raw), me.id);
+      const recoveryCode = raw.match(/.{1,4}/g).join('-');
+      return send(res, 200, { recoveryCode });
+    }
 
     if (pathname === '/api/me') {
       if (method === 'GET') return send(res, 200, { id: me.id, name: me.name, inviteCode: me.invite_code });
@@ -509,10 +560,11 @@ export function createRelay({
           return send(res, 200, messageView({ ...existing, heard_at: existing.created_at }));
         }
 
+        const waveform = parseWaveform(req.headers['x-waveform']);
         await fs.promises.writeFile(audioPath(id), audio);
         let message;
         try {
-          message = storeMessage(id, channel, me, durationMs, mime, audio.length);
+          message = storeMessage(id, channel, me, durationMs, mime, audio.length, waveform);
         } catch (err) {
           await fs.promises.rm(audioPath(id), { force: true }).catch(() => {});
           throw err;

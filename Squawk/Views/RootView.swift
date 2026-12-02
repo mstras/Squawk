@@ -25,9 +25,20 @@ struct RootView: View {
 struct OnboardingView: View {
     @EnvironmentObject private var model: AppModel
     @AppStorage("lastServer") private var server = "https://squawk.strasserco.com"
+    @State private var existingAccount = false
     @State private var name = ""
+    @State private var inviteCode = ""
+    @State private var recoveryCode = ""
     @State private var secret = ""
     @State private var busy = false
+
+    private var canSubmit: Bool {
+        guard !busy, !secret.isEmpty, !server.isEmpty else { return false }
+        if existingAccount {
+            return inviteCode.squawkCode.count == 6 && !recoveryCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !name.trimmingCharacters(in: .whitespaces).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -48,10 +59,38 @@ struct OnboardingView: View {
                 }
                 .listRowBackground(Color.clear)
 
-                Section("Your name") {
-                    TextField("What friends will see", text: $name)
-                        .textContentType(.givenName)
+                Section {
+                    Picker("Mode", selection: $existingAccount) {
+                        Text("New account").tag(false)
+                        Text("Existing account").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
                 }
+
+                if existingAccount {
+                    Section {
+                        TextField("Invite code (e.g. K7QX4M)", text: $inviteCode)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .font(.system(.body, design: .monospaced))
+                        TextField("Recovery key", text: $recoveryCode)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .font(.system(.body, design: .monospaced))
+                    } header: {
+                        Text("Your account")
+                    } footer: {
+                        Text("Enter the invite code and recovery key you saved from Settings.")
+                    }
+                } else {
+                    Section("Your name") {
+                        TextField("What friends will see", text: $name)
+                            .textContentType(.givenName)
+                    }
+                }
+
                 Section {
                     TextField("Server", text: $server)
                         .keyboardType(.URL)
@@ -68,17 +107,24 @@ struct OnboardingView: View {
                         busy = true
                         Task {
                             defer { busy = false }
-                            do { try await model.signIn(server: server, name: name, secret: secret) }
-                            catch { model.errorMessage = error.localizedDescription }
+                            do {
+                                if existingAccount {
+                                    try await model.recover(server: server, inviteCode: inviteCode.squawkCode, recoveryCode: recoveryCode, secret: secret)
+                                } else {
+                                    try await model.signIn(server: server, name: name, secret: secret)
+                                }
+                            } catch {
+                                model.errorMessage = error.localizedDescription
+                            }
                         }
                     } label: {
                         HStack {
                             Spacer()
-                            if busy { ProgressView() } else { Text("Get started").bold() }
+                            if busy { ProgressView() } else { Text(existingAccount ? "Sign in" : "Get started").bold() }
                             Spacer()
                         }
                     }
-                    .disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty || secret.isEmpty || server.isEmpty)
+                    .disabled(!canSubmit)
                 }
             }
         }

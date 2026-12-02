@@ -163,17 +163,50 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var autoPlay = AutoPlay.inOpenChannel
+    @State private var recoveryCode: String?
+    @State private var generatingRecovery = false
     @State private var confirmDelete = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Profile") {
+                Section {
                     TextField("Name", text: $name)
                         .onSubmit { Task { await model.rename(name) } }
                     if let code = model.me?.inviteCode {
                         LabeledContent("Invite code", value: code)
                     }
+                    if let recoveryCode {
+                        HStack {
+                            Text(recoveryCode)
+                                .font(.footnote.monospaced().bold())
+                            Spacer()
+                            Button { UIPasteboard.general.string = recoveryCode } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                        }
+                    } else {
+                        Button {
+                            generatingRecovery = true
+                            Task {
+                                recoveryCode = await model.generateRecoveryCode()
+                                generatingRecovery = false
+                            }
+                        } label: {
+                            HStack {
+                                Text("Generate recovery key")
+                                Spacer()
+                                if generatingRecovery { ProgressView() }
+                            }
+                        }
+                        .disabled(generatingRecovery)
+                    }
+                } header: {
+                    Text("Profile")
+                } footer: {
+                    Text(recoveryCode == nil
+                         ? "Generate a recovery key if you want to sign back into this account on a new phone."
+                         : "Save this key somewhere safe. Generating a new key replaces the previous one.")
                 }
                 Section {
                     Toggle("Auto-play in open conversation", isOn: $autoPlay)

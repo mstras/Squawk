@@ -308,3 +308,45 @@ test('APNs stays disabled (no crash) when the key is missing or bad', () => {
   assert.equal(bad.enabled, false);
   assert.ok(logs.some((l) => l.includes('push disabled')));
 });
+
+test('waveform header is sanitized and persisted with messages', async () => {
+  const a = await register('Nora');
+  const b = await register('Owen');
+  const c = (await api('POST', '/api/contacts', { token: a.token, json: { inviteCode: b.user.inviteCode } })).data;
+  const sent = await sendAudio(a.token, c.id, { 'x-waveform': '10,50,150,-5,80' });
+  assert.equal(sent.status, 201);
+  assert.deepEqual(sent.data.waveform, [10, 50, 100, 0, 80]);
+
+  const unheard = await api('GET', '/api/messages/unheard', { token: b.token });
+  assert.deepEqual(unheard.data[0].waveform, [10, 50, 100, 0, 80]);
+});
+
+test('account recovery issues a new token, preserves channels, and rotates old session', async () => {
+  const a = await register('Pat');
+  const b = await register('Quinn');
+  await api('POST', '/api/contacts', { token: a.token, json: { inviteCode: b.user.inviteCode } });
+
+  const rec = await api('POST', '/api/me/recovery', { token: a.token });
+  assert.equal(rec.status, 200);
+  assert.match(rec.data.recoveryCode, /^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/);
+
+  const bad = await api('POST', '/api/recover', {
+    json: { secret: SECRET, inviteCode: a.user.inviteCode, recoveryCode: 'XXXX-XXXX-XXXX-XXXX' },
+  });
+  assert.equal(bad.status, 403);
+
+  const wsOld = new WebSocket(`${base.replace('http', 'ws')}/ws`, { headers: { authorization: `Bearer ${a.token}` } });
+  await new Promise((r) => wsOld.on('open', r));
+  const wsClosed = new Promise((r) => wsOld.on('close', (code) => r(code)));
+
+  const ok = await api('POST', '/api/recover', {
+    json: { secret: SECRET, inviteCode: a.user.inviteCode.toLowerCase(), recoveryCode: rec.data.recoveryCode.toLowerCase() },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.data.user.id, a.user.id);
+  assert.notEqual(ok.data.token, a.token);
+  assert.equal(await wsClosed, 4002);
+
+  assert.equal((await api('GET', '/api/me', { token: a.token })).status, 401);
+  assert.equal((await api('GET', '/api/channels', { token: ok.data.token })).data.length, 1);
+});

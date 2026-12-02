@@ -5,9 +5,11 @@ final class LocalStore {
     private let root: URL
     private let audioDir: URL
     private let indexURL: URL
+    private let pendingURL: URL
     private let queue = DispatchQueue(label: "squawk.localstore")
     private let ioQueue = DispatchQueue(label: "squawk.localstore.io", qos: .utility)
     private var messages: [String: VoiceMessage] = [:]
+    private var pending: [String: PendingUpload] = [:]
     private var persistGeneration = 0
 
     init(folderName: String = "Squawk") {
@@ -15,10 +17,15 @@ final class LocalStore {
         root = base.appendingPathComponent(folderName, isDirectory: true)
         audioDir = root.appendingPathComponent("Audio", isDirectory: true)
         indexURL = root.appendingPathComponent("messages.json")
+        pendingURL = root.appendingPathComponent("pending.json")
         try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: indexURL),
            let list = try? JSONDecoder().decode([VoiceMessage].self, from: data) {
             messages = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        }
+        if let data = try? Data(contentsOf: pendingURL),
+           let list = try? JSONDecoder().decode([PendingUpload].self, from: data) {
+            pending = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         }
     }
 
@@ -75,6 +82,10 @@ final class LocalStore {
                 messages[id] = nil
                 try? FileManager.default.removeItem(at: audioURL(id))
             }
+            for (id, p) in pending where p.channelId == channelId {
+                pending[id] = nil
+                try? FileManager.default.removeItem(at: pendingAudioURL(id))
+            }
             persist()
         }
     }
@@ -82,6 +93,7 @@ final class LocalStore {
     func wipe() {
         queue.sync {
             messages = [:]
+            pending = [:]
             persistGeneration += 1
         }
         ioQueue.sync {
@@ -104,17 +116,61 @@ final class LocalStore {
         }
     }
 
+    // MARK: Pending outbox
+
+    func pendingAudioURL(_ id: String) -> URL { audioDir.appendingPathComponent("pending-\(id).m4a") }
+
+    func savePending(_ item: PendingUpload, copying file: URL) {
+        queue.sync {
+            try? FileManager.default.removeItem(at: pendingAudioURL(item.id))
+            try? FileManager.default.copyItem(at: file, to: pendingAudioURL(item.id))
+            pending[item.id] = item
+            persist()
+        }
+    }
+
+    func updatePendingError(_ id: String, error: String?) {
+        queue.sync {
+            guard var item = pending[id] else { return }
+            item.error = error
+            pending[id] = item
+            persist()
+        }
+    }
+
+    func removePending(_ id: String) {
+        queue.sync {
+            pending[id] = nil
+            try? FileManager.default.removeItem(at: pendingAudioURL(id))
+            persist()
+        }
+    }
+
+    func pendingUploads(in channelId: String? = nil) -> [PendingUpload] {
+        queue.sync {
+            pending.values
+                .filter { channelId == nil || $0.channelId == channelId }
+                .sorted { $0.createdAt < $1.createdAt }
+        }
+    }
+
     private func persist() {
         persistGeneration += 1
         let generation = persistGeneration
         let list = Array(messages.values)
+        let pendingList = Array(pending.values)
         let indexURL = self.indexURL
+        let pendingURL = self.pendingURL
         ioQueue.async { [weak self] in
             guard let self else { return }
             let current = self.queue.sync { self.persistGeneration }
             guard generation == current else { return }
-            if let data = try? JSONEncoder().encode(list) {
+            let encoder = JSONEncoder()
+            if let data = try? encoder.encode(list) {
                 try? data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            if let pendingData = try? encoder.encode(pendingList) {
+                try? pendingData.write(to: pendingURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
         }
     }

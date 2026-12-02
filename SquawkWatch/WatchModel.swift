@@ -8,6 +8,8 @@ final class WatchModel: NSObject, ObservableObject {
     @Published private(set) var credentials: Credentials?
     @Published private(set) var channels: [Channel] = []
     @Published private(set) var messagesByChannel: [String: [VoiceMessage]] = [:]
+    @Published private(set) var pendingByChannel: [String: [PendingUpload]] = [:]
+    @Published private(set) var sendingPendingIds: Set<String> = []
     @Published private(set) var unheard: [VoiceMessage] = []
     @Published private(set) var playingMessageId: String?
     @Published private(set) var isRecording = false
@@ -35,6 +37,7 @@ final class WatchModel: NSObject, ObservableObject {
         }
         credentials = CredentialStore.load()
         unheard = store.unheard()
+        pendingByChannel = Dictionary(grouping: store.pendingUploads(), by: \.channelId)
         if Demo.enabled { seedDemo() }
         player.onChange = { [weak self] id in self?.playingMessageId = id }
         player.onFinished = { [weak self] id in self?.didHear(id) }
@@ -64,7 +67,7 @@ final class WatchModel: NSObject, ObservableObject {
             Task { await refresh() }
         } else {
             store.wipe()
-            channels = []; unheard = []; messagesByChannel = [:]
+            channels = []; unheard = []; messagesByChannel = [:]; pendingByChannel = [:]; sendingPendingIds = []
         }
     }
 
@@ -141,6 +144,7 @@ final class WatchModel: NSObject, ObservableObject {
         var byChannel: [String: [VoiceMessage]] = [:]
         for c in channels { byChannel[c.id] = store.messages(in: c.id) }
         messagesByChannel = byChannel
+        pendingByChannel = Dictionary(grouping: store.pendingUploads(), by: \.channelId)
         let counts = Dictionary(grouping: unheard, by: \.channelId).mapValues(\.count)
         channels = channels.map {
             var c = $0
@@ -204,31 +208,71 @@ final class WatchModel: NSObject, ObservableObject {
         WKInterfaceDevice.current().play(.stop)
         let clip = recorder.stop()
         AudioSessionConfig.deactivate()
-        guard let clip, let api else {
-            if let clip { try? FileManager.default.removeItem(at: clip.file) }
+        guard let clip else { return }
+        let pending = PendingUpload(
+            id: UUID().uuidString,
+            channelId: channelId,
+            durationMs: clip.durationMs,
+            waveform: clip.waveform,
+            createdAt: Date().timeIntervalSince1970 * 1000,
+            error: nil
+        )
+        store.savePending(pending, copying: clip.file)
+        try? FileManager.default.removeItem(at: clip.file)
+        reload()
+        uploadPending(pending, retries: 3)
+    }
+
+    func retryUpload(_ item: PendingUpload) {
+        guard !sendingPendingIds.contains(item.id) else { return }
+        store.updatePendingError(item.id, error: nil)
+        reload()
+        uploadPending(item, retries: 2)
+    }
+
+    func discardPending(_ item: PendingUpload) {
+        store.removePending(item.id)
+        reload()
+    }
+
+    private func uploadPending(_ item: PendingUpload, retries: Int) {
+        guard let api else {
+            store.updatePendingError(item.id, error: "Not signed in.")
+            reload()
             return
         }
+        let file = store.pendingAudioURL(item.id)
         sending = true
+        sendingPendingIds.insert(item.id)
         Task {
             defer {
-                sending = false
-                try? FileManager.default.removeItem(at: clip.file)
+                sendingPendingIds.remove(item.id)
+                sending = !sendingPendingIds.isEmpty
             }
-            let id = UUID().uuidString
-            for attempt in 0..<3 {
+            for attempt in 0..<retries {
                 do {
-                    let message = try await api.upload(channelId: channelId, file: clip.file, durationMs: clip.durationMs, messageId: id)
-                    store.saveAudio(copying: clip.file, for: message.id)
+                    let message = try await api.upload(
+                        channelId: item.channelId,
+                        file: file,
+                        durationMs: item.durationMs,
+                        messageId: item.id,
+                        waveform: item.waveform
+                    )
+                    store.saveAudio(copying: file, for: message.id)
                     store.upsert([message])
+                    store.removePending(item.id)
                     reload()
                     WKInterfaceDevice.current().play(.success)
                     return
                 } catch {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_500_000_000)
+                    if attempt + 1 < retries {
+                        try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_500_000_000)
+                    }
                 }
             }
+            store.updatePendingError(item.id, error: "Message didn't send.")
+            reload()
             WKInterfaceDevice.current().play(.failure)
-            errorMessage = "Message didn't send."
         }
     }
 
@@ -239,8 +283,8 @@ final class WatchModel: NSObject, ObservableObject {
         Task { await play([message]) }
     }
 
-    func playUnheard(in channelId: String) {
-        Task { await play(unheard.filter { $0.channelId == channelId }) }
+    func playUnheard(in channelId: String? = nil) {
+        Task { await play(unheard.filter { channelId == nil || $0.channelId == channelId }) }
     }
 
     private func play(_ messages: [VoiceMessage]) async {

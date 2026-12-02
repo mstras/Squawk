@@ -14,10 +14,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var me: User?
     @Published private(set) var channels: [Channel] = []
     @Published private(set) var messagesByChannel: [String: [VoiceMessage]] = [:]
+    @Published private(set) var pendingByChannel: [String: [PendingUpload]] = [:]
+    @Published private(set) var sendingPendingIds: Set<String> = []
     @Published private(set) var unheard: [VoiceMessage] = []
     @Published private(set) var tunedChannelId: String?
     @Published private(set) var isTransmitting = false
     @Published private(set) var playingMessageId: String?
+    @Published private(set) var playingProgress: Double = 0
     @Published private(set) var isConnected = false
     @Published private(set) var uploadingCount = 0
     @Published var openChannelId: String?
@@ -63,9 +66,17 @@ final class AppModel: ObservableObject {
         credentials = CredentialStore.load()
         tunedChannelId = UserDefaults.standard.string(forKey: "tunedChannelId")
         unheard = store.unheard()
+        pendingByChannel = Dictionary(grouping: store.pendingUploads(), by: \.channelId)
 
         ptt.delegate = self
-        player.onChange = { [weak self] id in self?.playingMessageId = id }
+        player.onChange = { [weak self] id in
+            self?.playingMessageId = id
+            if id == nil { self?.playingProgress = 0 }
+        }
+        player.onProgress = { [weak self] id, ratio in
+            guard let self, self.playingMessageId == id else { return }
+            self.playingProgress = ratio
+        }
         player.onFinished = { [weak self] id in self?.didHear(id) }
         socket.onConnectionChange = { [weak self] up in
             self?.isConnected = up
@@ -89,16 +100,37 @@ final class AppModel: ObservableObject {
     // MARK: Account
 
     func signIn(server: String, name: String, secret: String) async throws {
+        let url = try normalizedServerURL(server)
+        let result = try await APIClient.register(server: url, name: name, secret: secret)
+        try await finishAuth(url: url, result: result)
+    }
+
+    func recover(server: String, inviteCode: String, recoveryCode: String, secret: String) async throws {
+        let url = try normalizedServerURL(server)
+        let result = try await APIClient.recover(server: url, inviteCode: inviteCode, recoveryCode: recoveryCode, secret: secret)
+        try await finishAuth(url: url, result: result)
+    }
+
+    private func normalizedServerURL(_ server: String) throws -> URL {
         var text = server.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.contains("://") { text = "https://" + text }
-        guard let url = URL(string: text), url.host != nil else { throw APIError.server(status: 0, message: "That server address doesn't look right.") }
-        let result = try await APIClient.register(server: url, name: name, secret: secret)
+        guard let url = URL(string: text), url.host != nil else {
+            throw APIError.server(status: 0, message: "That server address doesn't look right.")
+        }
+        return url
+    }
+
+    private func finishAuth(url: URL, result: RegisterResponse) async throws {
         let creds = Credentials(serverURL: url, token: result.token)
         CredentialStore.save(creds)
         credentials = creds
         me = result.user
         watch.send(creds)
         await afterSignIn()
+    }
+
+    func generateRecoveryCode() async -> String? {
+        await runReturning { try await self.api?.createRecoveryCode() }
     }
 
     func signOut(deleteAccount: Bool = false) async {
@@ -113,7 +145,10 @@ final class AppModel: ObservableObject {
         me = nil
         channels = []
         messagesByChannel = [:]
+        pendingByChannel = [:]
+        sendingPendingIds = []
         unheard = []
+        playingProgress = 0
         tunedChannelId = nil
         UserDefaults.standard.removeObject(forKey: "tunedChannelId")
         updateBadge()
@@ -235,6 +270,7 @@ final class AppModel: ObservableObject {
         var byChannel: [String: [VoiceMessage]] = [:]
         for id in Set(messagesByChannel.keys).union(channels.map(\.id)) { byChannel[id] = store.messages(in: id) }
         messagesByChannel = byChannel
+        pendingByChannel = Dictionary(grouping: store.pendingUploads(), by: \.channelId)
         let counts = Dictionary(grouping: unheard, by: \.channelId).mapValues(\.count)
         channels = channels.map {
             var c = $0
@@ -335,31 +371,71 @@ final class AppModel: ObservableObject {
     private var fallbackChannelId: String?
 
     private func send(_ clip: VoiceRecorder.Clip, to channelId: String) {
+        let messageId = UUID().uuidString
+        let pending = PendingUpload(
+            id: messageId,
+            channelId: channelId,
+            durationMs: clip.durationMs,
+            waveform: clip.waveform,
+            createdAt: Date().timeIntervalSince1970 * 1000,
+            error: nil
+        )
+        store.savePending(pending, copying: clip.file)
+        try? FileManager.default.removeItem(at: clip.file)
+        reloadLocal()
+        uploadPending(pending, retries: 4)
+    }
+
+    func retryUpload(_ item: PendingUpload) {
+        guard !sendingPendingIds.contains(item.id) else { return }
+        store.updatePendingError(item.id, error: nil)
+        reloadLocal()
+        uploadPending(item, retries: 2)
+    }
+
+    func discardPending(_ item: PendingUpload) {
+        store.removePending(item.id)
+        reloadLocal()
+    }
+
+    private func uploadPending(_ item: PendingUpload, retries: Int) {
         guard let api else {
-            try? FileManager.default.removeItem(at: clip.file)
+            store.updatePendingError(item.id, error: "Not signed in.")
+            reloadLocal()
             return
         }
-        let messageId = UUID().uuidString
+        let file = store.pendingAudioURL(item.id)
         uploadingCount += 1
+        sendingPendingIds.insert(item.id)
         Task {
             defer {
                 uploadingCount -= 1
-                try? FileManager.default.removeItem(at: clip.file)
+                sendingPendingIds.remove(item.id)
             }
             var lastError: Error?
-            for attempt in 0..<4 {
+            for attempt in 0..<retries {
                 do {
-                    let message = try await api.upload(channelId: channelId, file: clip.file, durationMs: clip.durationMs, messageId: messageId)
-                    store.saveAudio(copying: clip.file, for: message.id)
+                    let message = try await api.upload(
+                        channelId: item.channelId,
+                        file: file,
+                        durationMs: item.durationMs,
+                        messageId: item.id,
+                        waveform: item.waveform
+                    )
+                    store.saveAudio(copying: file, for: message.id)
                     store.upsert([message])
+                    store.removePending(item.id)
                     reloadLocal()
                     return
                 } catch {
                     lastError = error
-                    try? await Task.sleep(nanoseconds: UInt64(pow(2.0, Double(attempt))) * 1_000_000_000)
+                    if attempt + 1 < retries {
+                        try? await Task.sleep(nanoseconds: UInt64(pow(2.0, Double(attempt))) * 1_000_000_000)
+                    }
                 }
             }
-            errorMessage = "Message didn't send: \(lastError?.localizedDescription ?? "unknown error")"
+            store.updatePendingError(item.id, error: lastError?.localizedDescription ?? "Upload failed")
+            reloadLocal()
         }
     }
 

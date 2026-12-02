@@ -36,8 +36,21 @@ struct VoiceMessage: Codable, Identifiable, Hashable {
     let durationMs: Int
     let mime: String
     let size: Int
+    var waveform: [Int]?
     let createdAt: Double
     var heard: Bool
+
+    var date: Date { Date(timeIntervalSince1970: createdAt / 1000) }
+    var seconds: Int { max(1, Int((Double(durationMs) / 1000).rounded())) }
+}
+
+struct PendingUpload: Codable, Identifiable, Hashable {
+    let id: String
+    let channelId: String
+    let durationMs: Int
+    let waveform: [Int]
+    let createdAt: Double
+    var error: String?
 
     var date: Date { Date(timeIntervalSince1970: createdAt / 1000) }
     var seconds: Int { max(1, Int((Double(durationMs) / 1000).rounded())) }
@@ -46,6 +59,10 @@ struct VoiceMessage: Codable, Identifiable, Hashable {
 struct RegisterResponse: Codable {
     let token: String
     let user: User
+}
+
+struct RecoveryResponse: Codable {
+    let recoveryCode: String
 }
 
 struct UnheardCount: Codable {

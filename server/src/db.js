@@ -8,11 +8,12 @@ PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS users (
-  id           TEXT PRIMARY KEY,
-  name         TEXT NOT NULL,
-  token_hash   TEXT NOT NULL UNIQUE,
-  invite_code  TEXT NOT NULL UNIQUE,
-  created_at   INTEGER NOT NULL
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  token_hash     TEXT NOT NULL UNIQUE,
+  invite_code    TEXT NOT NULL UNIQUE,
+  recovery_hash  TEXT,
+  created_at     INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS devices (
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS messages (
   duration_ms  INTEGER NOT NULL,
   mime         TEXT NOT NULL,
   size         INTEGER NOT NULL,
+  waveform     TEXT,
   created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id, created_at);
@@ -68,5 +70,14 @@ export function openDatabase(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'squawk.db'));
   db.exec(SCHEMA);
+  ensureColumn(db, 'users', 'recovery_hash', 'TEXT');
+  ensureColumn(db, 'messages', 'waveform', 'TEXT');
   return db;
+}
+
+function ensureColumn(db, table, column, type) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
 }

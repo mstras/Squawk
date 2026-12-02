@@ -40,6 +40,15 @@ struct WatchChannelList: View {
 
     var body: some View {
         List {
+            if !model.unheard.isEmpty {
+                Button {
+                    model.playingMessageId == nil ? model.playUnheard() : model.stopPlayback()
+                } label: {
+                    Label(model.playingMessageId == nil ? "Play \(model.unheard.count) unheard" : "Stop",
+                          systemImage: model.playingMessageId == nil ? "play.fill" : "stop.fill")
+                }
+                .tint(.yellow)
+            }
             if model.channels.isEmpty {
                 Text("Add contacts and channels from your iPhone.")
                     .font(.footnote)
@@ -75,6 +84,7 @@ struct WatchChannelView: View {
 
     private var channel: Channel? { model.channels.first { $0.id == channelId } }
     private var unheardHere: Int { model.unheardCount(in: channelId) }
+    private var pendingHere: [PendingUpload] { model.pendingByChannel[channelId] ?? [] }
     private var recent: [VoiceMessage] { Array((model.messagesByChannel[channelId] ?? []).suffix(15).reversed()) }
 
     var body: some View {
@@ -90,6 +100,29 @@ struct WatchChannelView: View {
                               systemImage: model.playingMessageId == nil ? "play.fill" : "stop.fill")
                     }
                     .tint(.yellow)
+                }
+
+                ForEach(pendingHere.reversed()) { item in
+                    let isSending = model.sendingPendingIds.contains(item.id)
+                    HStack(spacing: 6) {
+                        Button { if !isSending { model.retryUpload(item) } } label: {
+                            HStack {
+                                Image(systemName: isSending ? "arrow.up.circle" : "exclamationmark.circle.fill")
+                                    .foregroundStyle(isSending ? .yellow : .orange)
+                                VStack(alignment: .leading) {
+                                    Text(isSending ? "Sending…" : "Tap to retry").font(.caption.bold())
+                                    Text(item.seconds.durationLabel).font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                        if !isSending {
+                            Button(role: .destructive) { model.discardPending(item) } label: {
+                                Image(systemName: "trash")
+                            }
+                            .frame(width: 32)
+                        }
+                    }
                 }
 
                 ForEach(recent) { m in

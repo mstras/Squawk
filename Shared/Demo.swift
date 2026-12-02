@@ -33,11 +33,19 @@ enum Demo {
     private static func ago(_ minutes: Double) -> Double { (Date().timeIntervalSince1970 - minutes * 60) * 1000 }
 
     static let messages: [VoiceMessage] = {
+        let waveforms: [[Int]] = [
+            [18, 42, 75, 62, 30, 84, 92, 68, 25, 55, 78, 48, 20, 64, 88, 50, 28, 15],
+            [22, 65, 88, 52, 74, 40, 20, 58, 82, 46, 24, 70, 90, 62, 36, 18, 44, 20],
+            [14, 35, 60, 85, 72, 45, 22, 38, 76, 94, 80, 54, 28, 66, 72, 42, 24, 16],
+            [26, 72, 58, 30, 64, 86, 48, 24, 52, 78, 60, 34, 22, 48, 70, 44, 26, 14],
+            [16, 48, 82, 94, 68, 36, 54, 88, 74, 40, 22, 62, 90, 76, 48, 32, 20, 14],
+        ]
         var n = 0
         func m(_ channel: String, _ sender: String, _ name: String, _ seconds: Int, _ minutes: Double, heard: Bool = true) -> VoiceMessage {
             n += 1
             return VoiceMessage(id: String(format: "D3E0D3E0-0000-4000-9000-%012ld", n), channelId: channel, senderId: sender,
                                 senderName: name, durationMs: seconds * 1000, mime: "audio/mp4", size: seconds * 4000,
+                                waveform: waveforms[(n - 1) % waveforms.count],
                                 createdAt: ago(minutes), heard: heard)
         }
         return [
