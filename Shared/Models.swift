@@ -73,3 +73,14 @@ extension Int {
         return s >= 60 ? String(format: "%d:%02d", s / 60, s % 60) : "\(s)s"
     }
 }
+
+extension String {
+    /// Extracts a 6-character Squawk invite/join code from typed input or pasted share text.
+    var squawkCode: String {
+        let upper = uppercased()
+        if let range = upper.range(of: #"\b[A-HJ-NP-Z2-9]{6}\b"#, options: [.regularExpression, .backwards]) {
+            return String(upper[range])
+        }
+        return upper.filter { $0.isLetter || $0.isNumber }
+    }
+}

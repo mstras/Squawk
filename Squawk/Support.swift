@@ -1,48 +1,16 @@
 import Foundation
-import Security
 import WatchConnectivity
-
-/// Stores the relay credentials in the Keychain (readable after first unlock so PTT wake-ups work while locked).
-enum CredentialStore {
-    private static let service = "com.strasserco.squawk"
-    private static let account = "relay"
-
-    static func load() -> Credentials? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-        return try? JSONDecoder().decode(Credentials.self, from: data)
-    }
-
-    static func save(_ credentials: Credentials?) {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(base as CFDictionary)
-        guard let credentials, let data = try? JSONEncoder().encode(credentials) else { return }
-        var add = base
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
-    }
-}
 
 /// Auto-reconnecting WebSocket for live events from the relay.
 final class EventSocket: NSObject, URLSessionWebSocketDelegate {
     var onEvent: ((ServerEvent) -> Void)?
     var onConnectionChange: ((Bool) -> Void)?
 
-    private var url: URL?
+    private var request: URLRequest?
     private var task: URLSessionWebSocketTask?
     private var session: URLSession!
     private var retryDelay: TimeInterval = 1
+    private var reconnectWork: DispatchWorkItem?
     private var wanted = false
 
     override init() {
@@ -50,23 +18,31 @@ final class EventSocket: NSObject, URLSessionWebSocketDelegate {
         session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
     }
 
-    func connect(to url: URL) {
-        if wanted, self.url == url, task != nil { return }
+    func connect(to request: URLRequest) {
+        if wanted, self.request?.url == request.url, task != nil { return }
         disconnect()
-        self.url = url
+        self.request = request
         wanted = true
         open()
     }
 
+    func resetBackoff() {
+        retryDelay = 1
+    }
+
     func disconnect() {
         wanted = false
+        reconnectWork?.cancel()
+        reconnectWork = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
     }
 
     private func open() {
-        guard wanted, let url else { return }
-        let task = session.webSocketTask(with: url)
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        guard wanted, let request else { return }
+        let task = session.webSocketTask(with: request)
         self.task = task
         task.resume()
         receive(on: task)
@@ -92,10 +68,15 @@ final class EventSocket: NSObject, URLSessionWebSocketDelegate {
     private func scheduleReconnect() {
         task = nil
         onConnectionChange?(false)
-        guard wanted else { return }
+        guard wanted, reconnectWork == nil else { return }
         let delay = retryDelay
         retryDelay = min(retryDelay * 2, 30)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.open() }
+        let work = DispatchWorkItem { [weak self] in
+            self?.reconnectWork = nil
+            self?.open()
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {

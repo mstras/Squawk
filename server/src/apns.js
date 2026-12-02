@@ -36,7 +36,7 @@ export class APNs {
 
     let pem = keyPem?.trim() ? normalizePem(keyPem) : null;
     if (!pem && keyPath) {
-      try { pem = fs.readFileSync(keyPath, 'utf8'); } catch { log(`[apns] no key file at ${keyPath}`); }
+      try { pem = normalizePem(fs.readFileSync(keyPath, 'utf8')); } catch { log(`[apns] no key file at ${keyPath}`); }
     }
     const missing = [!pem && 'APNS_KEY (or a key file)', !keyId && 'APNS_KEY_ID', !teamId && 'APNS_TEAM_ID', !bundleId && 'APNS_BUNDLE_ID'].filter(Boolean);
     if (missing.length) {
@@ -75,8 +75,17 @@ export class APNs {
     const existing = this.sessions[env];
     if (existing && !existing.closed && !existing.destroyed) return existing;
     const s = http2.connect(HOSTS[env]);
-    s.on('error', (err) => this.log(`[apns] ${env} session error: ${err.message}`));
-    s.on('goaway', () => s.close());
+    s.on('error', (err) => {
+      this.log(`[apns] ${env} session error: ${err.message}`);
+      if (this.sessions[env] === s) delete this.sessions[env];
+    });
+    s.on('goaway', () => {
+      if (this.sessions[env] === s) delete this.sessions[env];
+      s.close();
+    });
+    s.on('close', () => {
+      if (this.sessions[env] === s) delete this.sessions[env];
+    });
     this.sessions[env] = s;
     return s;
   }
@@ -85,9 +94,20 @@ export class APNs {
    * Send a push. Resolves to {status, reason}. Never rejects.
    * kind: 'ptt' (PushToTalk wake-up) or 'alert' (regular notification).
    */
-  send({ deviceToken, sandbox, kind, payload, collapseId }) {
-    if (!this.enabled) return Promise.resolve({ status: 0, reason: 'disabled' });
-    const env = sandbox ? 'sandbox' : 'production';
+  async send(opts) {
+    if (!this.enabled) return { status: 0, reason: 'disabled' };
+    const env = opts.sandbox ? 'sandbox' : 'production';
+    const first = await this._sendOnce(env, opts);
+    if (first.retryable) {
+      this.sessions[env]?.close();
+      delete this.sessions[env];
+      const second = await this._sendOnce(env, opts);
+      return { status: second.status, reason: second.reason };
+    }
+    return { status: first.status, reason: first.reason };
+  }
+
+  _sendOnce(env, { deviceToken, kind, payload, collapseId }) {
     const headers = {
       ':method': 'POST',
       ':path': `/3/device/${deviceToken}`,
@@ -106,7 +126,7 @@ export class APNs {
       try {
         req = this.session(env).request(headers);
       } catch (err) {
-        resolve({ status: 0, reason: err.message });
+        resolve({ status: 0, reason: err.message, retryable: true });
         return;
       }
       let status = 0;
@@ -118,10 +138,13 @@ export class APNs {
         let reason;
         try { reason = data ? JSON.parse(data).reason : undefined; } catch { reason = data; }
         if (status !== 200) this.log(`[apns] ${kind} push -> ${status} ${reason ?? ''}`);
-        resolve({ status, reason });
+        resolve({ status, reason, retryable: false });
       });
-      req.on('error', (err) => resolve({ status: 0, reason: err.message }));
-      req.setTimeout(10000, () => { req.close(); resolve({ status: 0, reason: 'timeout' }); });
+      req.on('error', (err) => {
+        const retryable = err.code === 'ERR_HTTP2_INVALID_SESSION' || err.code === 'ERR_HTTP2_GOAWAY_SESSION' || err.code === 'ECONNRESET';
+        resolve({ status: 0, reason: err.message, retryable });
+      });
+      req.setTimeout(10000, () => { req.close(); resolve({ status: 0, reason: 'timeout', retryable: false }); });
       req.end(body);
     });
   }

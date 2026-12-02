@@ -7,6 +7,8 @@ import { openDatabase } from './db.js';
 
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024; // ~8 MB; a 2-minute AAC clip is well under this
 const MAX_JSON_BYTES = 64 * 1024;
+const MAX_DURATION_MS = 180_000;
+const REGISTER_WINDOW_MS = 15 * 60 * 1000;
 const ALLOWED_MIME = new Set(['audio/mp4', 'audio/m4a', 'audio/x-m4a', 'audio/aac', 'audio/mpeg']);
 
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -70,7 +72,8 @@ function cleanName(name, max = 40) {
 
 /**
  * @param {{dataDir: string, registrationSecret: string, apns?: import('./apns.js').APNs,
- *          heardRetentionDays?: number, unheardRetentionDays?: number, log?: Function}} opts
+ *          heardRetentionDays?: number, unheardRetentionDays?: number,
+ *          maxRegisterFailures?: number, log?: Function}} opts
  */
 export function createRelay({
   dataDir,
@@ -78,6 +81,7 @@ export function createRelay({
   apns,
   heardRetentionDays = 30,
   unheardRetentionDays = 90,
+  maxRegisterFailures = 10,
   log = console.log,
 }) {
   if (!registrationSecret) throw new Error('REGISTRATION_SECRET is required');
@@ -100,9 +104,9 @@ export function createRelay({
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (user_id, id) DO UPDATE SET
         platform = excluded.platform,
-        apns_token = COALESCE(excluded.apns_token, devices.apns_token),
-        ptt_token = excluded.ptt_token,
-        ptt_channel_id = excluded.ptt_channel_id,
+        apns_token = CASE WHEN ? THEN excluded.apns_token ELSE devices.apns_token END,
+        ptt_token = CASE WHEN ? THEN excluded.ptt_token ELSE devices.ptt_token END,
+        ptt_channel_id = CASE WHEN ? THEN excluded.ptt_channel_id ELSE devices.ptt_channel_id END,
         sandbox = excluded.sandbox,
         updated_at = excluded.updated_at`),
     devicesForUser: db.prepare('SELECT * FROM devices WHERE user_id = ?'),
@@ -114,6 +118,7 @@ export function createRelay({
     channelByDirectKey: db.prepare('SELECT * FROM channels WHERE direct_key = ?'),
     insertChannel: db.prepare('INSERT INTO channels (id, kind, name, join_code, direct_key, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
     deleteChannel: db.prepare('DELETE FROM channels WHERE id = ?'),
+    channelMessageIds: db.prepare('SELECT id FROM messages WHERE channel_id = ?'),
     renameChannel: db.prepare('UPDATE channels SET name = ? WHERE id = ?'),
     isMember: db.prepare('SELECT 1 FROM members WHERE channel_id = ? AND user_id = ?'),
     addMember: db.prepare('INSERT OR IGNORE INTO members (channel_id, user_id, joined_at) VALUES (?, ?, ?)'),
@@ -315,16 +320,53 @@ export function createRelay({
   }
 
   const leaveChannel = tx((channel, user) => {
+    if (channel.kind === 'direct') {
+      const ids = q.channelMessageIds.all(channel.id).map((r) => r.id);
+      q.deleteChannel.run(channel.id);
+      return ids;
+    }
     q.removeMember.run(channel.id, user.id);
     // Drop the leaver's unheard backlog for this channel.
     q.markChannelHeard.run(now(), user.id, channel.id);
     if (q.memberCount.get(channel.id).n === 0) {
-      const ids = db.prepare('SELECT id FROM messages WHERE channel_id = ?').all(channel.id).map((r) => r.id);
+      const ids = q.channelMessageIds.all(channel.id).map((r) => r.id);
       q.deleteChannel.run(channel.id);
       return ids;
     }
     return [];
   });
+
+  const registerFailures = new Map();
+  function clientIp(req) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+    return req.socket?.remoteAddress ?? 'unknown';
+  }
+  function checkRegisterRateLimit(ip) {
+    const entry = registerFailures.get(ip);
+    if (!entry) return;
+    if (now() > entry.resetAt) { registerFailures.delete(ip); return; }
+    if (entry.count >= maxRegisterFailures) throw new HttpError(429, 'Too many failed attempts; try again later');
+  }
+  function recordRegisterFailure(ip) {
+    if (registerFailures.size > 5000) registerFailures.clear();
+    const t = now();
+    const entry = registerFailures.get(ip);
+    if (!entry || t > entry.resetAt) registerFailures.set(ip, { count: 1, resetAt: t + REGISTER_WINDOW_MS });
+    else entry.count += 1;
+  }
+
+  function notifyPeersForUserChannels(userId) {
+    const notified = new Set();
+    for (const c of q.channelsForUser.all(userId, userId)) {
+      for (const m of q.members.all(c.id)) {
+        if (m.id !== userId && !notified.has(m.id)) {
+          notified.add(m.id);
+          emit(m.id, { type: 'channels' });
+        }
+      }
+    }
+  }
 
   async function route(req, res, url) {
     const { pathname } = url;
@@ -334,8 +376,13 @@ export function createRelay({
     if (method === 'GET' && pathname === '/healthz') return send(res, 200, { ok: true });
 
     if (method === 'POST' && pathname === '/api/register') {
+      const ip = clientIp(req);
+      checkRegisterRateLimit(ip);
       const body = await readJson(req);
-      if (!safeEqual(body.secret ?? '', registrationSecret)) throw new HttpError(403, 'Wrong server password');
+      if (!safeEqual(body.secret ?? '', registrationSecret)) {
+        recordRegisterFailure(ip);
+        throw new HttpError(403, 'Wrong server password');
+      }
       const name = cleanName(body.name);
       const token = crypto.randomBytes(32).toString('base64url');
       const id = uuid();
@@ -350,12 +397,25 @@ export function createRelay({
       if (method === 'GET') return send(res, 200, { id: me.id, name: me.name, inviteCode: me.invite_code });
       if (method === 'PATCH') {
         const body = await readJson(req);
-        q.renameUser.run(cleanName(body.name), me.id);
-        return send(res, 200, { id: me.id, name: cleanName(body.name), inviteCode: me.invite_code });
+        const name = cleanName(body.name);
+        q.renameUser.run(name, me.id);
+        notifyPeersForUserChannels(me.id);
+        return send(res, 200, { id: me.id, name, inviteCode: me.invite_code });
       }
       if (method === 'DELETE') {
-        for (const c of q.channelsForUser.all(me.id, me.id)) deleteMessageFiles(leaveChannel(c, me));
+        const channels = q.channelsForUser.all(me.id, me.id);
+        const peers = new Set();
+        for (const c of channels) {
+          for (const m of q.members.all(c.id)) if (m.id !== me.id) peers.add(m.id);
+        }
+        for (const c of channels) deleteMessageFiles(leaveChannel(c, me));
         q.deleteUser.run(me.id);
+        for (const pid of peers) emit(pid, { type: 'channels' });
+        const userSockets = sockets.get(me.id);
+        if (userSockets) {
+          for (const ws of userSockets) ws.close(4001, 'Account deleted');
+          sockets.delete(me.id);
+        }
         return send(res, 204);
       }
     }
@@ -363,10 +423,14 @@ export function createRelay({
     if (method === 'POST' && pathname === '/api/devices') {
       const b = await readJson(req);
       if (!b.deviceId || !['ios', 'watchos'].includes(b.platform)) throw new HttpError(400, 'deviceId and platform are required');
+      const hasApns = Object.hasOwn(b, 'apnsToken') ? 1 : 0;
+      const hasPtt = Object.hasOwn(b, 'pttToken') ? 1 : 0;
+      const hasPttChannel = Object.hasOwn(b, 'pttChannelId') ? 1 : 0;
       q.upsertDevice.run(
         String(b.deviceId).slice(0, 64), me.id, b.platform,
         b.apnsToken ?? null, b.pttToken ?? null, b.pttChannelId ?? null,
         b.sandbox ? 1 : 0, now(),
+        hasApns, hasPtt, hasPttChannel,
       );
       return send(res, 204);
     }
@@ -408,8 +472,9 @@ export function createRelay({
         return send(res, 200, channelView(q.channel.get(channel.id), me.id));
       }
       if (method === 'DELETE') {
+        const peers = q.members.all(channel.id).map((member) => member.id).filter((id) => id !== me.id);
         deleteMessageFiles(leaveChannel(channel, me));
-        emitToChannel(channel.id, { type: 'channels' });
+        for (const pid of peers) emit(pid, { type: 'channels' });
         return send(res, 204);
       }
     }
@@ -429,7 +494,9 @@ export function createRelay({
         const mime = String(req.headers['content-type'] ?? '').split(';')[0].trim();
         if (!ALLOWED_MIME.has(mime)) throw new HttpError(415, 'Send AAC/M4A audio');
         const durationMs = Math.round(Number(req.headers['x-duration-ms']));
-        if (!Number.isFinite(durationMs) || durationMs <= 0) throw new HttpError(400, 'X-Duration-Ms header is required');
+        if (!Number.isFinite(durationMs) || durationMs <= 0 || durationMs > MAX_DURATION_MS) {
+          throw new HttpError(400, 'Valid X-Duration-Ms header is required');
+        }
         const audio = await readBody(req, MAX_AUDIO_BYTES);
         if (audio.length < 32) throw new HttpError(400, 'Empty recording');
 
@@ -443,7 +510,13 @@ export function createRelay({
         }
 
         await fs.promises.writeFile(audioPath(id), audio);
-        const message = storeMessage(id, channel, me, durationMs, mime, audio.length);
+        let message;
+        try {
+          message = storeMessage(id, channel, me, durationMs, mime, audio.length);
+        } catch (err) {
+          await fs.promises.rm(audioPath(id), { force: true }).catch(() => {});
+          throw err;
+        }
         const view = messageView(message);
 
         emitToChannel(channel.id, { type: 'message', message: { ...view, heard: false } }, me.id);
@@ -467,12 +540,19 @@ export function createRelay({
         const file = audioPath(message.id);
         let stat;
         try { stat = await fs.promises.stat(file); } catch { throw new HttpError(410, 'Audio has expired'); }
+        const stream = fs.createReadStream(file);
+        stream.on('error', (err) => {
+          log(`[http] audio read error ${message.id}: ${err.message}`);
+          if (!res.headersSent) send(res, 500, { error: 'Server error' });
+          else res.destroy();
+        });
+        res.on('close', () => stream.destroy());
         res.writeHead(200, {
           'content-type': message.mime,
           'content-length': stat.size,
           'cache-control': 'private, max-age=31536000, immutable',
         });
-        fs.createReadStream(file).pipe(res);
+        stream.pipe(res);
         return;
       }
 
@@ -512,7 +592,8 @@ export function createRelay({
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
-    const token = url.searchParams.get('token') ?? (req.headers.authorization ?? '').replace(/^Bearer /, '');
+    const authHeader = req.headers.authorization ?? '';
+    const token = (authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null) ?? url.searchParams.get('token');
     const user = url.pathname === '/ws' && token ? q.userByToken.get(sha256(token)) : null;
     if (!user) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -544,6 +625,23 @@ export function createRelay({
     for (const id of ids) q.deleteMessage.run(id);
     deleteMessageFiles(ids);
     if (ids.length) log(`[sweep] removed ${ids.length} expired message(s)`);
+
+    // Remove orphaned audio files whose message rows no longer exist (e.g. crash mid-upload).
+    const graceCutoff = now() - 60_000;
+    let orphans = 0;
+    for (const entry of fs.readdirSync(audioDir)) {
+      if (!entry.endsWith('.m4a')) continue;
+      const id = entry.slice(0, -4);
+      if (q.message.get(id)) continue;
+      const full = path.join(audioDir, entry);
+      try {
+        if (fs.statSync(full).mtimeMs < graceCutoff) {
+          fs.rmSync(full, { force: true });
+          orphans += 1;
+        }
+      } catch { /* file already removed */ }
+    }
+    if (orphans) log(`[sweep] removed ${orphans} orphaned audio file(s)`);
   }
   sweep();
   const sweeper = setInterval(sweep, 6 * 3600000);
@@ -555,6 +653,7 @@ export function createRelay({
       clearInterval(heartbeat);
       clearInterval(sweeper);
       for (const ws of wss.clients) ws.terminate();
+      wss.close();
       apns?.close();
       return new Promise((resolve) => server.close(() => { db.close(); resolve(); }));
     },

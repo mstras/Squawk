@@ -135,7 +135,7 @@ docker compose logs -f         # look for "push enabled" and "relay listening on
 | `APNS_KEY_ID`, `APNS_TEAM_ID` | for push | From developer.apple.com > Keys |
 | `APNS_KEY` | for push | Contents of the `.p8` key. Paste it as-is, on one line, or just the base64 body. Or leave it empty and put the file at `keys/AuthKey.p8`. |
 | `APNS_BUNDLE_ID` | | Defaults to `com.strasserco.squawk` |
-| `SQUAWK_VERSION` | | Image tag, e.g. `1.0.0` to pin a release (default `latest`) |
+| `SQUAWK_VERSION` | | Image tag, e.g. `1.2.0` to pin a release (default `latest`) |
 | `SQUAWK_DIR` | | Host folder for data and keys (default `/mnt/two/Containers/squawk-relay`) |
 | `SQUAWK_PORT` | | Host port (default `8787`) |
 | `HEARD_RETENTION_DAYS` / `UNHEARD_RETENTION_DAYS` | | Audio retention (defaults 30 / 90) |

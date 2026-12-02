@@ -16,7 +16,7 @@ final class WatchModel: NSObject, ObservableObject {
     @Published var errorMessage: String?
     var visibleChannelId: String?
 
-    private let store = LocalStore()
+    private let store = LocalStore(folderName: Demo.enabled ? "SquawkDemo" : "Squawk")
     private let player = VoicePlayer()
     private let recorder = VoiceRecorder()
     private var pollTask: Task<Void, Never>?
@@ -28,9 +28,12 @@ final class WatchModel: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        if let data = UserDefaults.standard.data(forKey: Self.credsKey) {
-            credentials = try? JSONDecoder().decode(Credentials.self, from: data)
+        if let legacyData = UserDefaults.standard.data(forKey: Self.credsKey),
+           let legacy = try? JSONDecoder().decode(Credentials.self, from: legacyData) {
+            CredentialStore.save(legacy)
+            UserDefaults.standard.removeObject(forKey: Self.credsKey)
         }
+        credentials = CredentialStore.load()
         unheard = store.unheard()
         if Demo.enabled { seedDemo() }
         player.onChange = { [weak self] id in self?.playingMessageId = id }
@@ -56,11 +59,10 @@ final class WatchModel: NSObject, ObservableObject {
     private func setCredentials(_ creds: Credentials?) {
         guard creds != credentials else { return }
         credentials = creds
-        if let creds, let data = try? JSONEncoder().encode(creds) {
-            UserDefaults.standard.set(data, forKey: Self.credsKey)
+        CredentialStore.save(creds)
+        if creds != nil {
             Task { await refresh() }
         } else {
-            UserDefaults.standard.removeObject(forKey: Self.credsKey)
             store.wipe()
             channels = []; unheard = []; messagesByChannel = [:]
         }
@@ -88,6 +90,13 @@ final class WatchModel: NSObject, ObservableObject {
     func becameInactive() {
         pollTask?.cancel()
         pollTask = nil
+        if holding || isRecording {
+            holding = false
+            isRecording = false
+            recorder.stopAndDiscard()
+            AudioSessionConfig.deactivate()
+        }
+        store.prune()
     }
 
     func refresh() async {
@@ -133,7 +142,15 @@ final class WatchModel: NSObject, ObservableObject {
         for c in channels { byChannel[c.id] = store.messages(in: c.id) }
         messagesByChannel = byChannel
         let counts = Dictionary(grouping: unheard, by: \.channelId).mapValues(\.count)
-        channels = channels.map { var c = $0; c.unheard = counts[c.id] ?? 0; return c }
+        channels = channels.map {
+            var c = $0
+            c.unheard = counts[c.id] ?? 0
+            if let latest = byChannel[c.id]?.last?.createdAt {
+                c.lastMessageAt = max(c.lastMessageAt ?? 0, latest)
+            }
+            return c
+        }
+        .sorted { $0.lastActivity > $1.lastActivity }
     }
 
     func unheardCount(in channelId: String) -> Int { unheard.filter { $0.channelId == channelId }.count }
@@ -165,11 +182,16 @@ final class WatchModel: NSObject, ObservableObject {
             do {
                 try AudioSessionConfig.activate()
                 try recorder.start()
-                guard holding else { recorder.stopAndDiscard(); return } // released before the mic was ready
+                guard holding else {
+                    recorder.stopAndDiscard()
+                    AudioSessionConfig.deactivate()
+                    return
+                } // released before the mic was ready
                 isRecording = true
                 WKInterfaceDevice.current().play(.start)
             } catch {
                 holding = false
+                AudioSessionConfig.deactivate()
                 errorMessage = "Couldn't start the microphone."
             }
         }
@@ -180,10 +202,18 @@ final class WatchModel: NSObject, ObservableObject {
         guard isRecording else { return }
         isRecording = false
         WKInterfaceDevice.current().play(.stop)
-        guard let clip = recorder.stop(), let api else { return }
+        let clip = recorder.stop()
+        AudioSessionConfig.deactivate()
+        guard let clip, let api else {
+            if let clip { try? FileManager.default.removeItem(at: clip.file) }
+            return
+        }
         sending = true
         Task {
-            defer { sending = false }
+            defer {
+                sending = false
+                try? FileManager.default.removeItem(at: clip.file)
+            }
             let id = UUID().uuidString
             for attempt in 0..<3 {
                 do {
