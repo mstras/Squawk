@@ -69,6 +69,7 @@ struct WatchChannelList: View {
 
 struct WatchChannelView: View {
     @EnvironmentObject private var model: WatchModel
+    @Environment(\.scenePhase) private var scenePhase
     let channelId: String
     @State private var pressing = false
 
@@ -111,6 +112,12 @@ struct WatchChannelView: View {
         .task { await model.loadMessages(for: channelId) }
         .onAppear { model.visibleChannelId = channelId }
         .onDisappear { if model.visibleChannelId == channelId { model.visibleChannelId = nil } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, pressing {
+                pressing = false
+                model.stopTalking(channelId: channelId)
+            }
+        }
     }
 
     private var talkButton: some View {

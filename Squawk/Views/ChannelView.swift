@@ -155,10 +155,10 @@ struct Waveform: View {
 
 struct TalkButton: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     let channel: Channel
     @State private var pressing = false
     @State private var level: CGFloat = 0
-    private let timer = Timer.publish(every: 0.08, on: .main, in: .common).autoconnect()
 
     var body: some View {
         let active = model.isTransmitting
@@ -193,7 +193,19 @@ struct TalkButton: View {
                     model.releaseTalk()
                 }
         )
-        .onReceive(timer) { _ in level = active ? CGFloat(model.inputLevel) : 0 }
+        .task(id: active) {
+            guard active else { level = 0; return }
+            while !Task.isCancelled {
+                level = CGFloat(model.inputLevel)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, pressing {
+                pressing = false
+                model.releaseTalk()
+            }
+        }
         .overlay(alignment: .topTrailing) {
             if model.uploadingCount > 0 {
                 ProgressView().padding(8)

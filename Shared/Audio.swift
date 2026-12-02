@@ -91,6 +91,7 @@ final class VoiceRecorder: NSObject {
 final class VoicePlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var queue: [(id: String, url: URL)] = []
+    private var manageSession = true
     private(set) var currentId: String?
 
     /// Called on the main thread when a message finishes playing all the way through.
@@ -102,6 +103,7 @@ final class VoicePlayer: NSObject, AVAudioPlayerDelegate {
 
     func play(_ items: [(id: String, url: URL)], manageSession: Bool = true) {
         stop(notify: false)
+        self.manageSession = manageSession
         queue = items
         if manageSession { try? AudioSessionConfig.activate() }
         next()
@@ -109,24 +111,28 @@ final class VoicePlayer: NSObject, AVAudioPlayerDelegate {
 
     func enqueue(id: String, url: URL) {
         if currentId == nil {
-            play([(id, url)])
+            play([(id, url)], manageSession: manageSession)
         } else if !queue.contains(where: { $0.id == id }) && currentId != id {
             queue.append((id, url))
         }
     }
 
     func stop(notify: Bool = true) {
+        let shouldDeactivate = manageSession && (player != nil || currentId != nil)
         player?.stop()
         player = nil
         queue = []
         currentId = nil
+        if shouldDeactivate { AudioSessionConfig.deactivate() }
         if notify { DispatchQueue.main.async { self.onChange?(nil) } }
     }
 
     private func next() {
         guard !queue.isEmpty else {
+            let shouldDeactivate = manageSession
             currentId = nil
             player = nil
+            if shouldDeactivate { AudioSessionConfig.deactivate() }
             DispatchQueue.main.async { self.onChange?(nil) }
             return
         }

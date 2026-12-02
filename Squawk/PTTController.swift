@@ -12,6 +12,8 @@ protocol PTTControllerDelegate: AnyObject {
     func pttTransmissionChanged(_ isTransmitting: Bool)
     func pttRecorded(clip: VoiceRecorder.Clip, channelId: String)
     func pttIncoming(messageId: String, channelId: String) async -> URL?
+    func pttFallbackNotification(messageId: String, channelId: String, senderName: String)
+    func pttWillUseAudio()
     func pttPlayed(messageId: String)
     func pttError(_ message: String)
 }
@@ -26,7 +28,8 @@ final class PTTController: NSObject, PTChannelManagerDelegate, PTChannelRestorat
     private let recorder = VoiceRecorder()
     private let player = VoicePlayer()
     private var isTransmitting = false
-    private var pendingIncoming: [(messageId: String, channelId: String)] = []
+    private var pendingIncoming: [(messageId: String, channelId: String, senderName: String)] = []
+    private var pendingJoin: (uuid: UUID, name: String)?
     private var audioSessionActive = false
     private let lock = NSLock()
 
@@ -64,13 +67,24 @@ final class PTTController: NSObject, PTChannelManagerDelegate, PTChannelRestorat
     func join(channelId: String, name: String) {
         guard let manager, let uuid = UUID(uuidString: channelId) else { return }
         rememberName(name, for: channelId)
-        if let current = activeChannelUUID, current != uuid { manager.leaveChannel(channelUUID: current) }
+        if let current = activeChannelUUID {
+            if current == uuid { return }
+            pendingJoin = (uuid, name)
+            manager.leaveChannel(channelUUID: current)
+            return
+        }
+        pendingJoin = nil
         manager.requestJoinChannel(channelUUID: uuid, descriptor: PTChannelDescriptor(name: name, image: Self.icon))
     }
 
     func leave() {
+        pendingJoin = nil
         guard let manager, let uuid = activeChannelUUID else { return }
         manager.leaveChannel(channelUUID: uuid)
+    }
+
+    func stopPlayback() {
+        player.stop(notify: false)
     }
 
     func updateName(_ name: String, channelId: String) {
@@ -101,7 +115,12 @@ final class PTTController: NSObject, PTChannelManagerDelegate, PTChannelRestorat
 
     func channelManager(_ channelManager: PTChannelManager, didLeaveChannel channelUUID: UUID, reason: PTChannelLeaveReason) {
         if activeChannelUUID == channelUUID { activeChannelUUID = nil }
+        let next = pendingJoin
+        pendingJoin = nil
         Task { @MainActor in delegate?.pttLeft(channelId: channelUUID.uuidString) }
+        if let next {
+            channelManager.requestJoinChannel(channelUUID: next.uuid, descriptor: PTChannelDescriptor(name: next.name, image: Self.icon))
+        }
     }
 
     func channelManager(_ channelManager: PTChannelManager, failedToJoinChannel channelUUID: UUID, error: Error) {
@@ -144,7 +163,7 @@ final class PTTController: NSObject, PTChannelManagerDelegate, PTChannelRestorat
         let sender = pushPayload["activeSpeaker"] as? String ?? pushPayload["senderName"] as? String ?? "Someone"
         let channelId = pushPayload["channelId"] as? String ?? channelUUID.uuidString
         lock.lock()
-        pendingIncoming.append((messageId, channelId))
+        pendingIncoming.append((messageId, channelId, sender))
         let active = audioSessionActive
         lock.unlock()
         if active { playPending() }
@@ -153,6 +172,7 @@ final class PTTController: NSObject, PTChannelManagerDelegate, PTChannelRestorat
 
     func channelManager(_ channelManager: PTChannelManager, didActivate audioSession: AVAudioSession) {
         lock.lock(); audioSessionActive = true; lock.unlock()
+        Task { @MainActor in delegate?.pttWillUseAudio() }
         if isTransmitting {
             do { try recorder.start() } catch { Task { await report(error.localizedDescription) } }
         } else {
@@ -182,13 +202,21 @@ final class PTTController: NSObject, PTChannelManagerDelegate, PTChannelRestorat
         lock.unlock()
         guard !items.isEmpty else { return }
         Task { @MainActor in
+            let bgTask = BackgroundTaskGuard()
+            bgTask.begin("SquawkPTT")
+            defer { bgTask.end() }
+
+            delegate?.pttWillUseAudio()
             for item in items {
-                guard let url = await delegate?.pttIncoming(messageId: item.messageId, channelId: item.channelId) else { continue }
-                // The PTT framework owns the audio session here, so don't activate it ourselves.
-                if player.currentId == nil {
-                    player.play([(item.messageId, url)], manageSession: false)
-                } else {
-                    player.enqueue(id: item.messageId, url: url)
+                if let url = await delegate?.pttIncoming(messageId: item.messageId, channelId: item.channelId) {
+                    // The PTT framework owns the audio session here, so don't activate it ourselves.
+                    if player.currentId == nil {
+                        player.play([(item.messageId, url)], manageSession: false)
+                    } else {
+                        player.enqueue(id: item.messageId, url: url)
+                    }
+                } else if UIApplication.shared.applicationState != .active {
+                    delegate?.pttFallbackNotification(messageId: item.messageId, channelId: item.channelId, senderName: item.senderName)
                 }
             }
             if player.currentId == nil { finishRemoteParticipant() }
@@ -211,4 +239,27 @@ final class PTTController: NSObject, PTChannelManagerDelegate, PTChannelRestorat
     @MainActor private func report(_ message: String) { delegate?.pttError(message) }
 
     private static let icon: UIImage? = UIImage(systemName: "antenna.radiowaves.left.and.right")
+}
+
+private final class BackgroundTaskGuard: @unchecked Sendable {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+    private let lock = NSLock()
+
+    @MainActor func begin(_ name: String) {
+        let taskId = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+        lock.lock()
+        id = taskId
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        let current = id
+        id = .invalid
+        lock.unlock()
+        guard current != .invalid else { return }
+        Task { @MainActor in UIApplication.shared.endBackgroundTask(current) }
+    }
 }

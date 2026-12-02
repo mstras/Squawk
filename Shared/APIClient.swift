@@ -87,11 +87,16 @@ struct APIClient {
     func rename(_ name: String) async throws -> User { try await json("PATCH", "api/me", ["name": name]) }
     func deleteAccount() async throws { try await raw("DELETE", "api/me") }
 
-    func registerDevice(id: String, platform: String, apnsToken: String?, pttToken: String?, pttChannelId: String?, sandbox: Bool) async throws {
+    func registerDevice(id: String, platform: String, apnsToken: String?, pttToken: String?, pttChannelId: String?, clearPTT: Bool = false, sandbox: Bool) async throws {
         var body: [String: Any] = ["deviceId": id, "platform": platform, "sandbox": sandbox]
         if let apnsToken { body["apnsToken"] = apnsToken }
-        if let pttToken { body["pttToken"] = pttToken }
-        if let pttChannelId { body["pttChannelId"] = pttChannelId }
+        if clearPTT {
+            body["pttToken"] = NSNull()
+            body["pttChannelId"] = NSNull()
+        } else {
+            if let pttToken { body["pttToken"] = pttToken }
+            if let pttChannelId { body["pttChannelId"] = pttChannelId }
+        }
         try await raw("POST", "api/devices", body)
     }
 
@@ -138,10 +143,12 @@ struct APIClient {
         return try Self.decoder.decode(VoiceMessage.self, from: data)
     }
 
-    var webSocketURL: URL? {
+    var webSocketRequest: URLRequest? {
         guard var components = URLComponents(url: baseURL.appendingPathComponent("ws"), resolvingAgainstBaseURL: false) else { return nil }
         components.scheme = components.scheme == "http" ? "ws" : "wss"
-        components.queryItems = [URLQueryItem(name: "token", value: token)]
-        return components.url
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        return request
     }
 }

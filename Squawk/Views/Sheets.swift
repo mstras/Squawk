@@ -42,11 +42,11 @@ struct AddContactView: View {
                     Button("Add") {
                         busy = true
                         Task {
-                            if let c = await model.addContact(code: code) { onAdded(c) }
+                            if let c = await model.addContact(code: code.squawkCode) { onAdded(c) }
                             busy = false
                         }
                     }
-                    .disabled(code.trimmingCharacters(in: .whitespaces).count < 6 || busy)
+                    .disabled(code.squawkCode.count < 6 || busy)
                 }
             }
         }
@@ -115,11 +115,11 @@ struct JoinGroupView: View {
                     Button("Join") {
                         busy = true
                         Task {
-                            if let c = await model.joinGroup(code: code) { onJoined(c) }
+                            if let c = await model.joinGroup(code: code.squawkCode) { onJoined(c) }
                             busy = false
                         }
                     }
-                    .disabled(code.trimmingCharacters(in: .whitespaces).count < 6 || busy)
+                    .disabled(code.squawkCode.count < 6 || busy)
                 }
             }
         }

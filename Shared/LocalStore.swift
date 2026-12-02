@@ -6,11 +6,13 @@ final class LocalStore {
     private let audioDir: URL
     private let indexURL: URL
     private let queue = DispatchQueue(label: "squawk.localstore")
+    private let ioQueue = DispatchQueue(label: "squawk.localstore.io", qos: .utility)
     private var messages: [String: VoiceMessage] = [:]
+    private var persistGeneration = 0
 
-    init() {
+    init(folderName: String = "Squawk") {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        root = base.appendingPathComponent("Squawk", isDirectory: true)
+        root = base.appendingPathComponent(folderName, isDirectory: true)
         audioDir = root.appendingPathComponent("Audio", isDirectory: true)
         indexURL = root.appendingPathComponent("messages.json")
         try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
@@ -80,6 +82,9 @@ final class LocalStore {
     func wipe() {
         queue.sync {
             messages = [:]
+            persistGeneration += 1
+        }
+        ioQueue.sync {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
         }
@@ -89,18 +94,28 @@ final class LocalStore {
     func prune(olderThanDays days: Int = 30) {
         let cutoff = (Date().timeIntervalSince1970 - Double(days) * 86400) * 1000
         queue.sync {
+            var changed = false
             for (id, m) in messages where m.heard && m.createdAt < cutoff {
                 messages[id] = nil
                 try? FileManager.default.removeItem(at: audioURL(id))
+                changed = true
             }
-            persist()
+            if changed { persist() }
         }
     }
 
     private func persist() {
+        persistGeneration += 1
+        let generation = persistGeneration
         let list = Array(messages.values)
-        if let data = try? JSONEncoder().encode(list) {
-            try? data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let indexURL = self.indexURL
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let current = self.queue.sync { self.persistGeneration }
+            guard generation == current else { return }
+            if let data = try? JSONEncoder().encode(list) {
+                try? data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
         }
     }
 

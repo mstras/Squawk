@@ -29,7 +29,7 @@ final class AppModel: ObservableObject {
 
     // MARK: Services
 
-    let store = LocalStore()
+    let store = LocalStore(folderName: Demo.enabled ? "SquawkDemo" : "Squawk")
     let ptt = PTTController()
     private let socket = EventSocket()
     private let player = VoicePlayer()
@@ -40,6 +40,9 @@ final class AppModel: ObservableObject {
     private var apnsToken: String?
     private var pttToken: String?
     private var started = false
+    private var isRegisteringDevice = false
+    private var needsDeviceReregister = false
+    private var pendingClearPTT = false
 
     private let deviceId: String = {
         if let id = UserDefaults.standard.string(forKey: "deviceId") { return id }
@@ -138,9 +141,11 @@ final class AppModel: ObservableObject {
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            socket.resetBackoff()
             connect()
             Task { await refresh() }
         case .background:
+            if fallbackChannelId != nil { releaseTalk() }
             socket.disconnect()
             store.prune()
         default: break
@@ -148,8 +153,8 @@ final class AppModel: ObservableObject {
     }
 
     private func connect() {
-        guard !Demo.enabled, let url = api?.webSocketURL else { return }
-        socket.connect(to: url)
+        guard !Demo.enabled, let request = api?.webSocketRequest else { return }
+        socket.connect(to: request)
     }
 
     func didRegisterForRemoteNotifications(token: Data) {
@@ -157,10 +162,33 @@ final class AppModel: ObservableObject {
         Task { await registerDevice() }
     }
 
-    private func registerDevice() async {
+    private func registerDevice(clearPTT: Bool = false) async {
+        if clearPTT { pendingClearPTT = true }
+        if isRegisteringDevice {
+            needsReregisterFlag()
+            return
+        }
         guard let api else { return }
-        try? await api.registerDevice(id: deviceId, platform: "ios", apnsToken: apnsToken, pttToken: pttToken,
-                                      pttChannelId: pttToken == nil ? nil : tunedChannelId, sandbox: isSandbox)
+        isRegisteringDevice = true
+        defer { isRegisteringDevice = false }
+        repeat {
+            needsDeviceReregister = false
+            let shouldClear = pendingClearPTT
+            pendingClearPTT = false
+            try? await api.registerDevice(
+                id: deviceId,
+                platform: "ios",
+                apnsToken: apnsToken,
+                pttToken: pttToken,
+                pttChannelId: pttToken == nil ? nil : tunedChannelId,
+                clearPTT: shouldClear,
+                sandbox: isSandbox
+            )
+        } while needsDeviceReregister
+    }
+
+    private func needsReregisterFlag() {
+        needsDeviceReregister = true
     }
 
     // MARK: Data
@@ -208,8 +236,15 @@ final class AppModel: ObservableObject {
         for id in Set(messagesByChannel.keys).union(channels.map(\.id)) { byChannel[id] = store.messages(in: id) }
         messagesByChannel = byChannel
         let counts = Dictionary(grouping: unheard, by: \.channelId).mapValues(\.count)
-        channels = channels.map { var c = $0; c.unheard = counts[c.id] ?? 0; return c }
-            .sorted { $0.lastActivity > $1.lastActivity }
+        channels = channels.map {
+            var c = $0
+            c.unheard = counts[c.id] ?? 0
+            if let latest = byChannel[c.id]?.last?.createdAt {
+                c.lastMessageAt = max(c.lastMessageAt ?? 0, latest)
+            }
+            return c
+        }
+        .sorted { $0.lastActivity > $1.lastActivity }
         updateBadge()
     }
 
@@ -286,7 +321,9 @@ final class AppModel: ObservableObject {
         if let channelId = fallbackChannelId {
             fallbackChannelId = nil
             isTransmitting = false
-            if let clip = recorder.stop() { send(clip, to: channelId) }
+            let clip = recorder.stop()
+            AudioSessionConfig.deactivate()
+            if let clip { send(clip, to: channelId) }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             return
         }
@@ -298,18 +335,23 @@ final class AppModel: ObservableObject {
     private var fallbackChannelId: String?
 
     private func send(_ clip: VoiceRecorder.Clip, to channelId: String) {
-        guard let api else { return }
+        guard let api else {
+            try? FileManager.default.removeItem(at: clip.file)
+            return
+        }
         let messageId = UUID().uuidString
         uploadingCount += 1
         Task {
-            defer { uploadingCount -= 1 }
+            defer {
+                uploadingCount -= 1
+                try? FileManager.default.removeItem(at: clip.file)
+            }
             var lastError: Error?
             for attempt in 0..<4 {
                 do {
                     let message = try await api.upload(channelId: channelId, file: clip.file, durationMs: clip.durationMs, messageId: messageId)
                     store.saveAudio(copying: clip.file, for: message.id)
                     store.upsert([message])
-                    try? FileManager.default.removeItem(at: clip.file)
                     reloadLocal()
                     return
                 } catch {
@@ -337,13 +379,14 @@ final class AppModel: ObservableObject {
 
     private func play(_ messages: [VoiceMessage]) async {
         guard let api, !messages.isEmpty else { return }
+        ptt.stopPlayback()
         var items: [(id: String, url: URL)] = []
         for m in messages {
             do { items.append((m.id, try await store.ensureAudio(for: m.id, api: api))) } catch {
                 errorMessage = "Couldn't load a message from \(m.senderName): \(error.localizedDescription)"
             }
         }
-        player.play(items)
+        if !items.isEmpty { player.play(items) }
     }
 
     func markAllHeard(in channelId: String) {
@@ -366,6 +409,9 @@ final class AppModel: ObservableObject {
         case "message":
             guard let m = event.message else { return }
             store.upsert([m])
+            if !channels.contains(where: { $0.id == m.channelId }) {
+                Task { await refresh() }
+            }
             reloadLocal()
             if !m.heard {
                 Task { await prefetch([m]) }
@@ -436,11 +482,12 @@ extension AppModel: PTTControllerDelegate {
         tunedChannelId = nil
         pttToken = nil
         UserDefaults.standard.removeObject(forKey: "tunedChannelId")
-        Task { await registerDevice() }
+        Task { await registerDevice(clearPTT: true) }
     }
 
     func pttReceivedToken(_ token: String) {
         pttToken = token
+        pendingClearPTT = false
         Task { await registerDevice() }
     }
 
@@ -457,6 +504,20 @@ extension AppModel: PTTControllerDelegate {
         if credentials == nil { credentials = CredentialStore.load() }
         guard let api else { return nil }
         return try? await store.ensureAudio(for: messageId, api: api)
+    }
+
+    func pttFallbackNotification(messageId: String, channelId: String, senderName: String) {
+        let content = UNMutableNotificationContent()
+        content.title = senderName
+        content.body = "Missed voice message (saved in Unheard)"
+        content.sound = .default
+        content.userInfo = ["channelId": channelId]
+        let req = UNNotificationRequest(identifier: "ptt-fallback-\(messageId)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    func pttWillUseAudio() {
+        player.stop()
     }
 
     func pttPlayed(messageId: String) {
