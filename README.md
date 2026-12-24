@@ -193,3 +193,7 @@ project.yml    XcodeGen spec
 ```
 
 Relay API, all under `Authorization: Bearer <token>` except `/api/register` and `/api/recover`: `POST /api/register`, `POST /api/recover`, `GET/PATCH/DELETE /api/me`, `POST /api/me/recovery`, `POST /api/devices`, `GET /api/channels`, `POST /api/contacts`, `POST /api/channels`, `POST /api/channels/join`, `DELETE /api/channels/:id`, `GET|POST /api/channels/:id/messages`, `GET /api/messages/unheard`, `GET /api/messages/:id/audio`, `POST /api/messages/:id/heard`, `POST /api/channels/:id/heard`, `WS /ws`.
+
+## License
+
+Copyright © 2026 Michael Strasser. All rights reserved. The source code is published for viewing only: it may not be used, copied, modified, hosted or redistributed without written permission. See [LICENSE](LICENSE).
