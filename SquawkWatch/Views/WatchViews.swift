@@ -37,6 +37,7 @@ struct WatchRootView: View {
 
 struct WatchChannelList: View {
     @EnvironmentObject private var model: WatchModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         List {
@@ -46,8 +47,11 @@ struct WatchChannelList: View {
                 } label: {
                     Label(model.playingMessageId == nil ? "Play \(model.unheard.count) unheard" : "Stop",
                           systemImage: model.playingMessageId == nil ? "play.fill" : "stop.fill")
+                        .rollingNumber(model.unheard.count, reduce: reduceMotion)
+                        .contentTransition(.symbolEffect(.replace))
                 }
                 .tint(.yellow)
+                .transition(.drop)
             }
             if model.channels.isEmpty {
                 Text("Add contacts and channels from your iPhone.")
@@ -63,15 +67,20 @@ struct WatchChannelList: View {
                         Spacer()
                         if channel.unheard > 0 {
                             Text("\(channel.unheard)")
-                                .font(.caption2.bold())
+                                .font(.caption2.bold().monospacedDigit())
+                                .rollingNumber(channel.unheard, reduce: reduceMotion)
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(.yellow, in: Capsule())
                                 .foregroundStyle(.black)
+                                .transition(.pop)
                         }
                     }
+                    .animation(Motion.allowed(Motion.enter, reduce: reduceMotion), value: channel.unheard > 0)
                 }
             }
         }
+        .animation(Motion.allowed(Motion.enter, reduce: reduceMotion), value: model.unheard.isEmpty)
+        .animation(Motion.allowed(Motion.state, reduce: reduceMotion), value: model.channels.map(\.id))
         .navigationDestination(for: String.self) { WatchChannelView(channelId: $0) }
     }
 }
@@ -79,6 +88,7 @@ struct WatchChannelList: View {
 struct WatchChannelView: View {
     @EnvironmentObject private var model: WatchModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let channelId: String
     @State private var pressing = false
 
@@ -98,8 +108,11 @@ struct WatchChannelView: View {
                     } label: {
                         Label(model.playingMessageId == nil ? "Play \(unheardHere) unheard" : "Stop",
                               systemImage: model.playingMessageId == nil ? "play.fill" : "stop.fill")
+                            .rollingNumber(unheardHere, reduce: reduceMotion)
+                            .contentTransition(.symbolEffect(.replace))
                     }
                     .tint(.yellow)
+                    .transition(.drop)
                 }
 
                 ForEach(pendingHere.reversed()) { item in
@@ -129,18 +142,25 @@ struct WatchChannelView: View {
                     Button { model.play(m) } label: {
                         HStack {
                             Image(systemName: model.playingMessageId == m.id ? "stop.circle.fill" : "play.circle.fill")
+                                .contentTransition(.symbolEffect(.replace))
                             VStack(alignment: .leading) {
                                 Text(m.senderId == model.myId ? "You" : m.senderName).font(.caption.bold())
                                 Text("\(m.seconds.durationLabel) · \(m.date.formatted(date: .omitted, time: .shortened))")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if !m.heard && m.senderId != model.myId { Circle().fill(.yellow).frame(width: 6, height: 6) }
+                            if !m.heard && m.senderId != model.myId {
+                                Circle().fill(.yellow).frame(width: 6, height: 6).transition(.pop)
+                            }
                         }
                     }
                 }
             }
         }
+        .animation(Motion.allowed(Motion.enter, reduce: reduceMotion), value: unheardHere > 0)
+        .animation(Motion.allowed(Motion.enter, reduce: reduceMotion), value: recent.map(\.id) + pendingHere.map(\.id))
+        .animation(Motion.allowed(Motion.state, reduce: reduceMotion), value: model.playingMessageId)
+        .animation(Motion.allowed(Motion.state, reduce: reduceMotion), value: model.sendingPendingIds)
         .navigationTitle(channel?.name ?? "")
         .task { await model.loadMessages(for: channelId) }
         .onAppear { model.visibleChannelId = channelId }
@@ -156,19 +176,30 @@ struct WatchChannelView: View {
     private var talkButton: some View {
         let active = model.isRecording
         return ZStack {
+            // Ring that blooms out while you talk.
+            Circle()
+                .strokeBorder(Color.red.opacity(0.45), lineWidth: 3)
+                .scaleEffect(active ? 1.12 : 0.9)
+                .opacity(active ? 1 : 0)
             Circle().fill(active ? Color.red : Color.yellow)
             VStack(spacing: 2) {
                 if model.sending && !active {
                     ProgressView()
                 } else {
                     Image(systemName: active ? "waveform" : "mic.fill").font(.title2)
+                        .contentTransition(.symbolEffect(.replace))
+                        .symbolEffect(.variableColor.iterative, isActive: active && !reduceMotion)
                 }
                 Text(active ? "Release" : "Hold to talk").font(.caption2.bold())
+                    .contentTransition(.opacity)
             }
             .foregroundStyle(active ? .white : .black)
         }
         .frame(width: 96, height: 96)
-        .scaleEffect(pressing ? 0.95 : 1)
+        .scaleEffect(pressing && !reduceMotion ? 0.92 : 1)
+        .animation(Motion.allowed(pressing ? Motion.press : Motion.release, reduce: reduceMotion), value: pressing)
+        .animation(Motion.allowed(Motion.state, reduce: reduceMotion), value: active)
+        .animation(Motion.allowed(Motion.state, reduce: reduceMotion), value: model.sending)
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in

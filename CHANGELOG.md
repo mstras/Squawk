@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.4.0
+
+### Motion and feel (iPhone and Apple Watch)
+- **Talk button:** springs in under your thumb and bounces back on release; while you talk, two red rings grow and shrink with your voice and the waveform icon animates. Haptic taps on start and stop now come from the button itself, so they also fire when talking through walkie-talkie mode.
+- **Rolling numbers:** unheard counts on badges, the Unheard banner and the Play unheard buttons tick over instead of jumping.
+- **Messages arriving:** new messages and outbox items slide into the conversation; conversations glide to the top of the list when a message arrives; badges and unheard dots pop in and fade out.
+- **Now playing:** the playing bubble gets a yellow outline and a slight lift, play/stop icons morph, and the waveform fills smoothly.
+- **Outbox:** messages being sent shimmer; a message that fails to send shakes once with an error haptic.
+- **Smoother state changes:** the walkie-talkie caption, the Unheard banner and the Play unheard row animate in and out.
+- **Reduce Motion:** every animation turns off when Reduce Motion is on in Settings > Accessibility > Motion; haptics stay.
+- All timings come from one shared file (`Shared/Motion.swift`) so motion stays consistent.
+
+### Relay
+- No changes; version bumped to 1.4.0 to match the apps.
+
 ## v1.3.0
 
 ### New features & UX

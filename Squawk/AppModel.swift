@@ -347,7 +347,6 @@ final class AppModel: ObservableObject {
             try recorder.start()
             isTransmitting = true
             fallbackChannelId = channel.id
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         } catch {
             errorMessage = "Couldn't use the microphone. Check Settings › Squawk › Microphone."
         }
@@ -360,7 +359,6 @@ final class AppModel: ObservableObject {
             let clip = recorder.stop()
             AudioSessionConfig.deactivate()
             if let clip { send(clip, to: channelId) }
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             return
         }
         if ptt.isAvailable { ptt.stopTransmitting() }
@@ -519,7 +517,16 @@ final class AppModel: ObservableObject {
         tunedChannelId = Demo.familyId
         reloadLocal()
         switch Demo.screen {
-        case "channel": openChannelId = Demo.familyId
+        case "channel":
+            openChannelId = Demo.familyId
+            // Show the newer states in screenshots: a message mid-playback and one waiting in the outbox.
+            playingMessageId = "D3E0D3E0-0000-4000-9000-000000000003"
+            playingProgress = 0.45
+            store.savePending(PendingUpload(id: "D3E0D3E0-0000-4000-9000-0000000000FF", channelId: Demo.familyId,
+                                            durationMs: 5000, waveform: [20, 45, 70, 55, 85, 60, 35, 50, 75, 40, 25, 60, 80, 45, 30, 55, 40, 20],
+                                            createdAt: Date().timeIntervalSince1970 * 1000, error: "Offline"),
+                              copying: FileManager.default.temporaryDirectory.appendingPathComponent("none.m4a"))
+            reloadLocal()
         case "talking": openChannelId = Demo.momId; isTransmitting = true
         default: break
         }

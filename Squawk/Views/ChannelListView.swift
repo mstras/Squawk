@@ -4,6 +4,7 @@ struct ChannelListView: View {
     @EnvironmentObject private var model: AppModel
     @State private var path: [String] = []
     @State private var sheet: Sheet?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum Sheet: String, Identifiable {
         case addContact, newGroup, joinGroup, settings
@@ -47,6 +48,10 @@ struct ChannelListView: View {
                     ForEach(groups) { ChannelRow(channel: $0) }
                 }
             }
+            // Banners drop in, and conversations glide to the top when a message arrives.
+            .animation(Motion.allowed(Motion.enter, reduce: reduceMotion), value: model.unheard.isEmpty)
+            .animation(Motion.allowed(Motion.enter, reduce: reduceMotion), value: model.tunedChannelId)
+            .animation(Motion.allowed(Motion.state, reduce: reduceMotion), value: model.channels.map(\.id))
             .navigationTitle("Squawk")
             .navigationDestination(for: String.self) { id in ChannelView(channelId: id) }
             .refreshable { await model.refresh() }
@@ -64,6 +69,7 @@ struct ChannelListView: View {
                 ToolbarItem(placement: .status) {
                     if !model.isConnected {
                         Label("Offline", systemImage: "wifi.slash").font(.caption).foregroundStyle(.secondary)
+                            .transition(.opacity)
                     }
                 }
             }
@@ -99,6 +105,7 @@ struct ChannelListView: View {
 
 struct ChannelRow: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let channel: Channel
 
     var body: some View {
@@ -110,19 +117,25 @@ struct ChannelRow: View {
                         Text(channel.name).font(.body.weight(channel.unheard > 0 ? .semibold : .regular))
                         if model.tunedChannelId == channel.id {
                             Image(systemName: "antenna.radiowaves.left.and.right").font(.caption).foregroundStyle(.yellow)
+                                .transition(.pop)
                         }
                     }
                     Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                        .contentTransition(.numericText(value: Double(channel.unheard)))
                 }
                 Spacer()
                 if channel.unheard > 0 {
                     Text("\(channel.unheard)")
-                        .font(.caption.bold())
+                        .font(.caption.bold().monospacedDigit())
+                        .rollingNumber(channel.unheard, reduce: reduceMotion)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(.yellow, in: Capsule())
                         .foregroundStyle(.black)
+                        .transition(.pop)
                 }
             }
+            .animation(Motion.allowed(Motion.enter, reduce: reduceMotion), value: channel.unheard > 0)
+            .animation(Motion.allowed(Motion.state, reduce: reduceMotion), value: model.tunedChannelId == channel.id)
         }
         .swipeActions {
             Button(role: .destructive) { Task { await model.leave(channel) } } label: {
@@ -140,12 +153,14 @@ struct ChannelRow: View {
 
 struct UnheardBanner: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack {
             Image(systemName: "envelope.badge.fill").foregroundStyle(.yellow).font(.title2)
             VStack(alignment: .leading) {
                 Text("\(model.unheard.count) unheard message\(model.unheard.count == 1 ? "" : "s")").font(.headline)
+                    .rollingNumber(model.unheard.count, reduce: reduceMotion)
                 Text(Set(model.unheard.map(\.senderName)).sorted().joined(separator: ", "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -154,12 +169,14 @@ struct UnheardBanner: View {
                 if model.playingMessageId != nil { model.stopPlayback() } else { model.playUnheard() }
             } label: {
                 Image(systemName: model.playingMessageId != nil ? "stop.fill" : "play.fill")
+                    .contentTransition(.symbolEffect(.replace))
                     .padding(10)
                     .background(.yellow, in: Circle())
                     .foregroundStyle(.black)
             }
             .buttonStyle(.plain)
         }
+        .transition(.drop)
     }
 }
 
